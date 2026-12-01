@@ -26,6 +26,15 @@ export function jobAddress(job: Record<string, unknown>) {
     .join(", ");
 }
 
+export function jobCustomerName(job: Record<string, unknown>) {
+  const customer = object(job.customer);
+  const company = text(customer.company) || text(customer.company_name);
+  if (company) return company;
+  const display = text(customer.display_name) || text(customer.name);
+  if (display) return display;
+  return [customer.first_name, customer.last_name].map(text).filter(Boolean).join(" ");
+}
+
 export function housecallGet(url: URL, apiKey: string) {
   return fetch(url, {
     cache: "no-store",

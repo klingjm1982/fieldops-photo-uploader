@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
-import { google } from "googleapis";
 import { Readable } from "stream";
 import sgMail from "@sendgrid/mail";
-import { readServiceAccount } from "@/app/lib/googleServiceAccount";
 import { buildCorrigoQueue } from "@/app/lib/corrigoSync";
+import { appendUploadLogRow } from "@/app/lib/uploadLog";
 
 import {
   datePartsFromServiceDate,
@@ -18,6 +17,10 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 // ---------- Email helper (SendGrid) ----------
 async function sendUploadEmail(params: { to: string; from: string; subject: string; text: string }) {
   const key = process.env.SENDGRID_API_KEY;
@@ -28,76 +31,6 @@ async function sendUploadEmail(params: { to: string; from: string; subject: stri
     from: params.from,
     subject: params.subject,
     text: params.text,
-  });
-}
-
-async function getSheetsClient() {
-  const { clientEmail, privateKey } = readServiceAccount();
-  const auth = new google.auth.JWT({
-    email: clientEmail,
-    key: privateKey,
-    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
-  });
-  await auth.authorize();
-  return google.sheets({ version: "v4", auth });
-}
-
-// ---------- Sheets append helper ----------
-async function appendUploadLogRow(params: {
-  timestampISO: string;
-  serviceDate: string;
-  address: string;
-  siteId: string;
-  addressFolderId: string;
-  weekFolderName: string;
-  weekFolderId: string;
-  driveFileIds: string[];
-  driveLinks: string[];
-  originalFilenames: string[];
-  uploadedBy?: string;
-  notes?: string;
-}) {
-  const sheetId = process.env.GOOGLE_SHEET_ID;
-  const tab = process.env.GOOGLE_UPLOADS_TAB || "UploadsLog";
-  if (!sheetId) throw new Error("Missing GOOGLE_SHEET_ID");
-
-  const sheets = await getSheetsClient();
-  const headerResp = await sheets.spreadsheets.values.get({
-    spreadsheetId: sheetId,
-    range: `${tab}!A1:K1`,
-  });
-  const headers = headerResp.data.values?.[0] ?? [];
-  const hasServiceDateHeader = headers.some((header) => String(header ?? "").trim().toLowerCase() === "servicedate");
-  if (!hasServiceDateHeader) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId: sheetId,
-      range: `${tab}!K1`,
-      valueInputOption: "USER_ENTERED",
-      requestBody: { values: [["serviceDate"]] },
-    });
-  }
-
-  // One row summary. Store multiple links/ids as newline-separated text.
-  const values = [[
-    params.timestampISO,
-    params.address,
-    params.siteId,
-    params.addressFolderId,
-    params.weekFolderName,
-    `${params.driveFileIds.length} file(s)`,                   // DriveFileId column becomes “count”
-    params.driveLinks.join("\n"),                              // DriveLink column: list of links
-    params.originalFilenames.join("\n"),                       // OriginalFilename column: list
-    params.uploadedBy || "",
-    params.notes || "",
-    params.serviceDate,
-  ]];
-
-  await sheets.spreadsheets.values.append({
-    spreadsheetId: sheetId,
-    range: `${tab}!A:K`,
-    valueInputOption: "USER_ENTERED",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values },
   });
 }
 
@@ -117,6 +50,7 @@ export async function POST(req: Request) {
     const requestedServiceDate = String(form.get("serviceDate") ?? "").trim();
     const uploadedBy = String(form.get("uploadedBy") ?? "");
     const notes = String(form.get("notes") ?? "");
+    const customer = String(form.get("customer") ?? "");
 
     if (files.length === 0) {
       return NextResponse.json({ message: "Missing files" }, { status: 400 });
@@ -198,6 +132,7 @@ export async function POST(req: Request) {
         originalFilenames,
         uploadedBy,
         notes: [notes, ...conversionNotes].filter(Boolean).join(" | "),
+        customer,
       });
       sheetLogged = true;
 
@@ -205,12 +140,12 @@ export async function POST(req: Request) {
         const month = serviceDate.slice(0, 7);
         const result = await buildCorrigoQueue(month);
         corrigoQueueCreated = result.created;
-      } catch (err: any) {
-        corrigoQueueError = err?.message ?? String(err);
+      } catch (err: unknown) {
+        corrigoQueueError = errorMessage(err);
         console.error("Corrigo queue build failed after upload:", err);
       }
-    } catch (err: any) {
-      sheetError = err?.message ?? String(err);
+    } catch (err: unknown) {
+      sheetError = errorMessage(err);
       console.error("UploadsLog append failed:", err);
     }
 
@@ -244,8 +179,8 @@ export async function POST(req: Request) {
       });
 
       emailSent = true;
-    } catch (err: any) {
-      emailError = err?.message ?? String(err);
+    } catch (err: unknown) {
+      emailError = errorMessage(err);
       console.error("Email send failed:", err);
     }
 
@@ -270,8 +205,8 @@ export async function POST(req: Request) {
       corrigoQueue: { created: corrigoQueueCreated, error: corrigoQueueError },
       email: { sent: emailSent, error: emailError },
     });
-  } catch (e: any) {
+  } catch (e: unknown) {
     console.error("Upload error:", e);
-    return NextResponse.json({ message: e?.message ?? "Upload failed" }, { status: 500 });
+    return NextResponse.json({ message: errorMessage(e) || "Upload failed" }, { status: 500 });
   }
 }

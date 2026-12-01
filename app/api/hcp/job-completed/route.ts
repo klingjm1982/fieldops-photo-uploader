@@ -19,6 +19,31 @@ function signatureValid(headers: Headers, raw: Uint8Array, secret: string) {
   return received.length === expected.length && timingSafeEqual(received, expected);
 }
 
+function legacyZapierHook() {
+  const value = process.env.HCP_LEGACY_ZAPIER_WEBHOOK_URL?.trim();
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.hostname !== "hooks.zapier.com" || !url.pathname.startsWith("/hooks/catch/")) {
+      throw new Error("HCP_LEGACY_ZAPIER_WEBHOOK_URL must be a Zapier Catch Hook URL.");
+    }
+    return url;
+  } catch {
+    throw new Error("HCP_LEGACY_ZAPIER_WEBHOOK_URL is invalid.");
+  }
+}
+
+async function forwardToLegacyZapier(url: URL, bytes: Uint8Array) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: Buffer.from(bytes),
+    redirect: "error",
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!response.ok) throw new Error(`Zapier returned HTTP ${response.status}.`);
+}
+
 export async function POST(request: Request) {
   const bytes = new Uint8Array(await request.arrayBuffer());
   if (bytes.length > 1_000_000) return new Response(null, { status: 413 });
@@ -43,8 +68,22 @@ export async function POST(request: Request) {
   const completedAt = Number.isFinite(completed) ? new Date(completed).toISOString() : "";
   const eventId = createHash("sha256").update(completedAt ? JSON.stringify([jobId, completedAt]) : bytes).digest("hex");
   try {
-    const queued = await photoSyncStore().enqueue(eventId, jobId, completedAt);
-    return Response.json({ queued }, { status: queued ? 202 : 200 });
+    const store = photoSyncStore();
+    const queued = await store.enqueue(eventId, jobId, completedAt);
+    const hook = legacyZapierHook();
+    const relay = hook ? await store.claimLegacyRelay(eventId) : null;
+    if (hook && relay) {
+      try {
+        await forwardToLegacyZapier(hook, bytes);
+        await relay.sent();
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "Zapier forwarding failed.";
+        await relay.failed(reason);
+        console.error("Housecall Pro completion could not be forwarded to the legacy Zapier hook.", { jobId });
+        return new Response(null, { status: 503 });
+      }
+    }
+    return Response.json({ queued, legacyForwarded: Boolean(relay) }, { status: queued ? 202 : 200 });
   } catch {
     console.error("Housecall Pro completion could not be queued.", { jobId });
     return new Response(null, { status: 503 });

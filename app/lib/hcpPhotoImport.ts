@@ -259,3 +259,37 @@ export async function importHcpPhoto(params: {
     throw new PhotoImportError("Drive is still settling the previous import. Retry to check the same file ID.", 409);
   }
 }
+
+export async function importedHcpPhotoBatch(params: {
+  keys: string[];
+  folderId: string;
+  serviceDate: string;
+}) {
+  const dateParts = datePartsFromServiceDate(params.serviceDate);
+  if (!dateParts) throw new PhotoImportError("Enter a valid service date.", 400);
+  const week = weekFolderName(dateParts);
+  const drive = await getDriveClient(10_000);
+  const destination = await getDestination(drive, params.folderId);
+  const weekFolderId = await weeklyFolder(drive, params.folderId, week, destination.driveId);
+  const wanted = new Set(params.keys);
+  const { data } = await drive.files.list({
+    q: `'${weekFolderId}' in parents and trashed=false`,
+    fields: `files(id,name,webViewLink,appProperties),nextPageToken`,
+    pageSize: 1000,
+    supportsAllDrives: true,
+    includeItemsFromAllDrives: true,
+    ...(destination.driveId ? { corpora: "drive", driveId: destination.driveId } : {}),
+  });
+  if (data.nextPageToken) throw new Error("The weekly Drive folder contains too many files to verify in one pass.");
+  const files = (data.files ?? []).filter(file => wanted.has(file.appProperties?.[IMPORT_KEY] ?? ""));
+  if (files.length !== wanted.size) throw new Error("One or more imported HCP photos are not yet visible in Drive.");
+  return {
+    weekFolderName: week,
+    weekFolderId,
+    files: files.map(file => ({
+      id: file.id ?? "",
+      link: file.webViewLink || (file.id ? `https://drive.google.com/open?id=${encodeURIComponent(file.id)}` : ""),
+      name: file.name ?? "Housecall-Pro-photo",
+    })).filter(file => file.id),
+  };
+}

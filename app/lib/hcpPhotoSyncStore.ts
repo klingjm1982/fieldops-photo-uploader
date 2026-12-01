@@ -4,6 +4,7 @@ import { readServiceAccount } from "@/app/lib/googleServiceAccount";
 type Fields = NonNullable<firestore_v1.Schema$Document["fields"]>;
 const JOBS = "hcpPhotoSyncJobs";
 const RESERVATIONS = "hcpPhotoSyncFiles";
+const LEGACY_RELAYS = "hcpLegacyZapierRelays";
 
 function hasStatus(error: unknown, status: number) {
   return typeof error === "object" && error !== null && "code" in error && Number(error.code) === status;
@@ -17,8 +18,13 @@ const timestamp = (time: number) => ({ timestampValue: new Date(time).toISOStrin
 const string = (value: string) => ({ stringValue: value });
 const integer = (value: number) => ({ integerValue: String(value) });
 
+function integerField(fields: Fields | null | undefined, field: string) {
+  return Number(fields?.[field]?.integerValue ?? 0);
+}
+
 export type SyncJob = {
   name: string;
+  eventId: string;
   jobId: string;
   completedAt: string;
   imported: string[];
@@ -74,6 +80,48 @@ export function photoSyncStore() {
       }));
     },
 
+    async claimLegacyRelay(eventId: string) {
+      const name = `${parent}/${LEGACY_RELAYS}/${eventId}`;
+      const now = Date.now();
+      const leaseUntil = now + 30_000;
+      let relay = await get(name);
+      if (stringField(relay?.fields, "status") === "sent") return null;
+      if (Date.parse(relay?.fields?.leaseUntil?.timestampValue ?? "") > now) return null;
+
+      if (!relay) {
+        relay = await create(LEGACY_RELAYS, eventId, {
+          status: string("forwarding"), attempts: integer(1), leaseUntil: timestamp(leaseUntil),
+          updatedAt: timestamp(now),
+        });
+      } else if (relay.updateTime) {
+        try {
+          relay = await patch(name, {
+            status: string("forwarding"), attempts: integer(integerField(relay.fields, "attempts") + 1),
+            leaseUntil: timestamp(leaseUntil), updatedAt: timestamp(now),
+          }, ["status", "attempts", "leaseUntil", "updatedAt"], relay.updateTime);
+        } catch (error) {
+          if (hasStatus(error, 409) || hasStatus(error, 412)) return null;
+          throw error;
+        }
+      }
+      if (!relay?.updateTime) return null;
+      const claimedAt = relay.updateTime;
+      return {
+        async sent() {
+          await patch(name, {
+            status: string("sent"), forwardedAt: timestamp(Date.now()), leaseUntil: timestamp(Date.now()),
+            lastError: string(""), updatedAt: timestamp(Date.now()),
+          }, ["status", "forwardedAt", "leaseUntil", "lastError", "updatedAt"], claimedAt);
+        },
+        async failed(reason: string) {
+          await patch(name, {
+            status: string("failed"), leaseUntil: timestamp(Date.now()), lastError: string(reason.slice(0, 300)),
+            updatedAt: timestamp(Date.now()),
+          }, ["status", "leaseUntil", "lastError", "updatedAt"], claimedAt);
+        },
+      };
+    },
+
     async claimWorker() {
       // Longer than the function timeout so a restarted worker cannot overlap Drive writes.
       const name = `${parent}/hcpPhotoSyncControl/worker`;
@@ -116,6 +164,7 @@ export function photoSyncStore() {
         const fields = document.fields ?? {};
         return [{
           name: document.name,
+          eventId: document.name.split("/").pop() ?? "",
           jobId: stringField(fields, "jobId"),
           completedAt: stringField(fields, "completedAt"),
           imported: (fields.imported?.arrayValue?.values ?? []).flatMap(value => value.stringValue ? [value.stringValue] : []),

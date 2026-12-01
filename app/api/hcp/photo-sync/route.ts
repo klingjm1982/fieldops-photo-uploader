@@ -1,8 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { fetchHcpJob, hcpAddressKey, inspectAttachment, object, text } from "@/app/lib/hcpJobs";
-import { checkHcpDriveFolder, importHcpPhoto, photoHostAllowed, PhotoImportError } from "@/app/lib/hcpPhotoImport";
+import { fetchHcpJob, hcpAddressKey, inspectAttachment, jobAddress, jobCustomerName, object, text } from "@/app/lib/hcpJobs";
+import { checkHcpDriveFolder, importedHcpPhotoBatch, importHcpPhoto, photoHostAllowed, PhotoImportError } from "@/app/lib/hcpPhotoImport";
 import { photoSyncStore, type SyncJob } from "@/app/lib/hcpPhotoSyncStore";
 import { localTimeParts } from "@/app/lib/photoUploadStorage";
+import { appendUploadLogRow } from "@/app/lib/uploadLog";
+import { buildCorrigoQueue } from "@/app/lib/corrigoSync";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -84,6 +86,27 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
     entry.recheck = true;
     entry.attempts = 0;
     return store.update(entry, "recheck", Date.now() + 10 * MINUTE, "", addressId);
+  }
+  if (entry.imported.length) {
+    const batch = await importedHcpPhotoBatch({ keys: entry.imported, folderId, serviceDate });
+    const loggedAt = localTimeParts(new Date(), process.env.SERVICE_TIME_ZONE || "America/Chicago");
+    await appendUploadLogRow({
+      timestampISO: loggedAt.iso,
+      serviceDate,
+      address: jobAddress(job),
+      siteId: folderId,
+      addressFolderId: folderId,
+      weekFolderName: batch.weekFolderName,
+      weekFolderId: batch.weekFolderId,
+      driveFileIds: batch.files.map(file => file.id),
+      driveLinks: batch.files.map(file => file.link),
+      originalFilenames: batch.files.map(file => file.name),
+      uploadedBy: "Housecall Pro",
+      notes: `Automatically imported from HCP job ${entry.jobId}`,
+      customer: jobCustomerName(job),
+      sourceId: `hcp:${entry.eventId}`,
+    });
+    await buildCorrigoQueue(serviceDate.slice(0, 7));
   }
   return store.update(entry, entry.imported.length ? "imported" : "no_photos", undefined, "", addressId);
 }
