@@ -1,0 +1,121 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { fetchHcpJob, hcpAddressKey, inspectAttachment, object, text } from "@/app/lib/hcpJobs";
+import { checkHcpDriveFolder, importHcpPhoto, photoHostAllowed, PhotoImportError } from "@/app/lib/hcpPhotoImport";
+import { photoSyncStore, type SyncJob } from "@/app/lib/hcpPhotoSyncStore";
+import { localTimeParts } from "@/app/lib/photoUploadStorage";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 120;
+
+const MINUTE = 60_000;
+type Store = ReturnType<typeof photoSyncStore>;
+
+function authorized(request: Request) {
+  const secret = process.env.CRON_SECRET?.trim();
+  if (!secret) return false;
+  const hash = (value: string) => createHash("sha256").update(value).digest();
+  return timingSafeEqual(hash(request.headers.get("authorization") ?? ""), hash(`Bearer ${secret}`));
+}
+
+async function retry(store: Store, entry: SyncJob, reason: string, addressId?: string) {
+  entry.attempts += 1;
+  const dueAt = entry.attempts < 6 ? Date.now() + Math.min(2 ** entry.attempts, 30) * MINUTE : undefined;
+  await store.update(entry, dueAt ? "retry" : "failed", dueAt, reason, addressId);
+}
+
+async function processJob(store: Store, entry: SyncJob, key: string, deadline: number) {
+  const { job, status } = await fetchHcpJob(entry.jobId, key);
+  if (!job) return retry(store, entry, `hcp_job_lookup_${status}`);
+
+  const completed = Date.parse(text(object(job.work_timestamps).completed_at));
+  if (!Number.isFinite(completed)) return retry(store, entry, "hcp_completion_not_visible");
+  if (entry.completedAt && Date.parse(entry.completedAt) !== completed) {
+    if (Date.parse(entry.completedAt) > completed) return retry(store, entry, "hcp_completion_not_visible");
+    return store.update(entry, "superseded", undefined, "newer_completion_visible");
+  }
+  const addressId = hcpAddressKey(job);
+  if (!addressId) return store.update(entry, "skipped", undefined, "no_hcp_service_address_key");
+  const folderId = await store.destination(addressId);
+  if (!folderId) return store.update(entry, "skipped", undefined, "destination_not_enabled", addressId);
+
+  if (!Array.isArray(job.attachments)) return retry(store, entry, "hcp_attachments_unavailable", addressId);
+  const photos = job.attachments.map(value => inspectAttachment(value, entry.jobId)).filter(photo => photo.summary.isPhoto);
+  if (process.env.HCP_PHOTO_SYNC_DRY_RUN !== "false") {
+    await checkHcpDriveFolder(folderId, 10_000);
+    const importable = photos.filter(({ url, summary }) => url && summary.key && photoHostAllowed(url)).length;
+    return store.update(entry, "dry_run", undefined, `eligible_${importable}_of_${photos.length}_photo_attachments`, addressId);
+  }
+
+  const serviceDate = localTimeParts(new Date(completed), process.env.SERVICE_TIME_ZONE || "America/Chicago").date;
+  const imported = new Set(entry.imported);
+  let failedPhoto = "";
+  for (const { url, summary } of photos) {
+    if (imported.has(summary.key)) continue;
+    if (Date.now() >= deadline) {
+      if (failedPhoto) return retry(store, entry, failedPhoto, addressId);
+      return store.update(entry, "pending", Date.now() + MINUTE, "", addressId);
+    }
+    if (!url || !summary.key) {
+      failedPhoto = "hcp_photo_link_missing";
+      continue;
+    }
+    try {
+      await importHcpPhoto({
+        key: summary.key,
+        url,
+        filename: summary.name || "Housecall-Pro-photo",
+        mimeType: summary.mimeType,
+        folderId,
+        serviceDate,
+        saveReservation: store.reserve,
+      });
+    } catch (error) {
+      failedPhoto = error instanceof PhotoImportError ? `photo_import_http_${error.status}` : "photo_import_failed";
+      continue;
+    }
+    imported.add(summary.key);
+    entry.imported.push(summary.key);
+    await store.update(entry, "pending", Date.now(), "", addressId);
+  }
+
+  if (failedPhoto) return retry(store, entry, failedPhoto, addressId);
+  if (!entry.recheck) {
+    entry.recheck = true;
+    entry.attempts = 0;
+    return store.update(entry, "recheck", Date.now() + 10 * MINUTE, "", addressId);
+  }
+  return store.update(entry, entry.imported.length ? "imported" : "no_photos", undefined, "", addressId);
+}
+
+export async function GET(request: Request) {
+  if (process.env.HCP_PHOTO_SYNC_ENABLED !== "true") return new Response(null, { status: 204 });
+  if (!authorized(request)) return new Response(null, { status: 401 });
+  const apiKey = process.env.HCP_API_KEY?.trim();
+  if (!apiKey) return new Response(null, { status: 503 });
+
+  const deadline = Date.now() + 45_000;
+  try {
+    const store = photoSyncStore();
+    const release = await store.claimWorker();
+    if (!release) return new Response(null, { status: 204 });
+    let processed = 0;
+    try {
+      for (const entry of await store.dueJobs()) {
+        if (Date.now() >= deadline) break;
+        try {
+          await processJob(store, entry, apiKey, deadline);
+          processed += 1;
+        } catch {
+          await retry(store, entry, "job_processing_failed");
+        }
+      }
+    } finally {
+      await release();
+    }
+    return Response.json({ processed });
+  } catch {
+    console.error("Housecall Pro photo sync worker could not finish.");
+    return new Response(null, { status: 503 });
+  }
+}
