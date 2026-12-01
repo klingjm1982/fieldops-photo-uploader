@@ -35,12 +35,12 @@ export async function appendUploadLogRow(params: {
   const sheets = await getSheetsClient();
   const headerResp = await sheets.spreadsheets.values.get({
     spreadsheetId: sheetId,
-    range: `${tab}!A1:L1`,
+    range: `${tab}!A1:U1`,
   });
   const headers = headerResp.data.values?.[0] ?? [];
   const requiredHeaders = [
     [10, "serviceDate"],
-    [11, "Customer"],
+    [20, "Customer"],
   ] as const;
   const headerUpdates = requiredHeaders.filter(([index, value]) =>
     String(headers[index] ?? "").trim().toLowerCase() !== value.toLowerCase()
@@ -69,7 +69,7 @@ export async function appendUploadLogRow(params: {
 
   await sheets.spreadsheets.values.append({
     spreadsheetId: sheetId,
-    range: `${tab}!A:L`,
+    range: `${tab}!A:U`,
     valueInputOption: "USER_ENTERED",
     insertDataOption: "INSERT_ROWS",
     requestBody: { values: [[
@@ -84,6 +84,15 @@ export async function appendUploadLogRow(params: {
       params.uploadedBy || "",
       [params.notes, params.sourceId ? `[source:${params.sourceId}]` : ""].filter(Boolean).join(" "),
       params.serviceDate,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
       params.customer || "",
     ]] },
   });
