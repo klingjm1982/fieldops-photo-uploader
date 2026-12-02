@@ -29,7 +29,8 @@ function legacyZapierHook() {
     }
     return url;
   } catch {
-    throw new Error("HCP_LEGACY_ZAPIER_WEBHOOK_URL is invalid.");
+    console.error("HCP_LEGACY_ZAPIER_WEBHOOK_URL is invalid; skipping the optional legacy relay.");
+    return null;
   }
 }
 
@@ -79,8 +80,7 @@ export async function POST(request: Request) {
       } catch (error) {
         const reason = error instanceof Error ? error.message : "Zapier forwarding failed.";
         await relay.failed(reason);
-        console.error("Housecall Pro completion could not be forwarded to the legacy Zapier hook.", { jobId });
-        return new Response(null, { status: 503 });
+        console.error("Housecall Pro completion could not be forwarded to the legacy Zapier hook.", { jobId, reason });
       }
     }
     return Response.json({ queued, legacyForwarded: Boolean(relay) }, { status: queued ? 202 : 200 });
