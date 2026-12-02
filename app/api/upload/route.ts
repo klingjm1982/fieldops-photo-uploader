@@ -50,7 +50,7 @@ export async function POST(req: Request) {
     const requestedServiceDate = String(form.get("serviceDate") ?? "").trim();
     const uploadedBy = String(form.get("uploadedBy") ?? "");
     const notes = String(form.get("notes") ?? "");
-    const customer = String(form.get("customer") ?? "");
+    const requestedCustomer = String(form.get("customer") ?? "");
 
     if (files.length === 0) {
       return NextResponse.json({ message: "Missing files" }, { status: 400 });
@@ -117,9 +117,11 @@ export async function POST(req: Request) {
     let sheetError: string | null = null;
     let corrigoQueueCreated = 0;
     let corrigoQueueError: string | null = null;
+    let customer = "";
+    let routingDestination = "unassigned";
 
     try {
-      await appendUploadLogRow({
+      const logResult = await appendUploadLogRow({
         timestampISO: localNow.iso,
         serviceDate,
         address: displayName,
@@ -132,17 +134,21 @@ export async function POST(req: Request) {
         originalFilenames,
         uploadedBy,
         notes: [notes, ...conversionNotes].filter(Boolean).join(" | "),
-        customer,
+        customer: requestedCustomer,
       });
       sheetLogged = true;
+      customer = logResult.customer;
+      routingDestination = logResult.route;
 
-      try {
-        const month = serviceDate.slice(0, 7);
-        const result = await buildCorrigoQueue(month);
-        corrigoQueueCreated = result.created;
-      } catch (err: unknown) {
-        corrigoQueueError = errorMessage(err);
-        console.error("Corrigo queue build failed after upload:", err);
+      if (logResult.route === "corrigo") {
+        try {
+          const month = serviceDate.slice(0, 7);
+          const result = await buildCorrigoQueue(month);
+          corrigoQueueCreated = result.created;
+        } catch (err: unknown) {
+          corrigoQueueError = errorMessage(err);
+          console.error("Corrigo queue build failed after upload:", err);
+        }
       }
     } catch (err: unknown) {
       sheetError = errorMessage(err);
@@ -203,6 +209,7 @@ export async function POST(req: Request) {
       })),
       sheet: { logged: sheetLogged, error: sheetError },
       corrigoQueue: { created: corrigoQueueCreated, error: corrigoQueueError },
+      routing: { customer, destination: routingDestination },
       email: { sent: emailSent, error: emailError },
     });
   } catch (e: unknown) {

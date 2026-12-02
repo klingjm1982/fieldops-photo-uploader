@@ -243,7 +243,7 @@ export default function Page() {
     form.append("siteId", selected?.siteId ?? "");
     form.append("folderId", selected?.folderId ?? "");
     form.append("displayName", selected?.displayName ?? "");
-    form.append("customer", selected?.subCompany || selected?.clientName || "");
+    form.append("customer", selected?.clientName || selected?.subCompany || "");
     form.append("serviceDate", serviceDate);
 
     setStage("uploading");

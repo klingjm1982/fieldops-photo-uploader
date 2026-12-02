@@ -1,6 +1,6 @@
 # Import photos when a Housecall Pro job finishes
 
-A signed `job.completed` webhook queues a job in Firestore. The Vercel worker reads the job's attachments from the Housecall Pro API and copies supported photos to the site's `YYYY-Www` folder in Google Drive. The week uses the job's completion date in `SERVICE_TIME_ZONE` (America/Chicago by default). After the delayed attachment check, it adds one idempotent batch row to `UploadsLog`, including the HCP customer in its own `customer` column, then refreshes the Corrigo queue. The worker retries failed imports and checks again ten minutes after its first successful pass for photos that appeared late.
+A signed `job.completed` webhook queues a job in Firestore. The Vercel worker reads the job's attachments from the Housecall Pro API and copies supported photos to the site's `YYYY-Www` folder in Google Drive. The week uses the job's completion date in `SERVICE_TIME_ZONE` (America/Chicago by default). After the delayed attachment check, it matches the Drive folder ID to `Sites!B:B`, copies the `Client` value from `Sites!F:F` into `UploadsLog!U:U`, and uses that verified customer to route Take5 to Corrigo or Chipotle to the ServiceChannel path. The worker retries failed imports and checks again ten minutes after its first successful pass for photos that appeared late.
 
 ## Set up the test site
 

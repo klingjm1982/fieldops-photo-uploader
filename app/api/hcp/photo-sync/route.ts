@@ -90,7 +90,7 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
   if (entry.imported.length) {
     const batch = await importedHcpPhotoBatch({ keys: entry.imported, folderId, serviceDate });
     const loggedAt = localTimeParts(new Date(), process.env.SERVICE_TIME_ZONE || "America/Chicago");
-    await appendUploadLogRow({
+    const logResult = await appendUploadLogRow({
       timestampISO: loggedAt.iso,
       serviceDate,
       address: jobAddress(job),
@@ -106,7 +106,9 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
       customer: jobCustomerName(job),
       sourceId: `hcp:${entry.eventId}`,
     });
-    await buildCorrigoQueue(serviceDate.slice(0, 7));
+    if (logResult.route === "corrigo") {
+      await buildCorrigoQueue(serviceDate.slice(0, 7));
+    }
   }
   return store.update(entry, entry.imported.length ? "imported" : "no_photos", undefined, "", addressId);
 }
