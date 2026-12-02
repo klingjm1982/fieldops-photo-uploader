@@ -7,6 +7,7 @@ import {
   quoteSheetTitle,
   workOrderSiteListTab,
 } from "@/app/lib/siteSubCompanyOverrides";
+import { routeForCustomer } from "@/app/lib/uploadLog";
 
 export type CorrigoWorkOrder = {
   month: string;
@@ -429,9 +430,12 @@ function parseUploadGroups(rows: unknown[][], timeZone: string, month: string) {
   const linksIdx = headerIndex(headers, ["driveLinks", "driveLink"], 6);
   const filenamesIdx = headerIndex(headers, ["originalFilenames", "originalFilename"], 7);
   const serviceDateIdx = headerIndex(headers, ["serviceDate", "service date"], -1);
+  const customerIdx = headerIndex(headers, ["customer", "client", "clientName"], -1);
   const groups = new Map<string, UploadGroup>();
 
   for (const row of body) {
+    const customer = cell(row, customerIdx);
+    if (customer && routeForCustomer(customer) !== "corrigo") continue;
     const timestamp = cell(row, timestampIdx);
     const parts = localDateParts(timestamp, timeZone);
     const siteId = cell(row, siteIdx);

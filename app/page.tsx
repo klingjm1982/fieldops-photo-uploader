@@ -10,6 +10,8 @@ type Site = {
   address?: string;
   folderId?: string; // Drive folder id
   propertySize?: string;
+  clientName?: string;
+  subCompany?: string;
 };
 
 // Vercel rejects oversized request bodies before the upload handler can run.
@@ -241,6 +243,7 @@ export default function Page() {
     form.append("siteId", selected?.siteId ?? "");
     form.append("folderId", selected?.folderId ?? "");
     form.append("displayName", selected?.displayName ?? "");
+    form.append("customer", selected?.clientName || selected?.subCompany || "");
     form.append("serviceDate", serviceDate);
 
     setStage("uploading");

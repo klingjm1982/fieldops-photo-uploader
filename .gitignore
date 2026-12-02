@@ -49,3 +49,6 @@ yarn-error.log*
 next-env.d.ts
 credentials/service-account.json
 .env.local
+
+# Local Housecall Pro import reservations
+/.fieldops-hcp-imports/
