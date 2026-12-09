@@ -3,7 +3,7 @@ import { fetchHcpJob, hcpAddressKey, inspectAttachment, jobAddress, jobCustomerN
 import { checkHcpDriveFolder, importedHcpPhotoBatch, importHcpPhoto, photoHostAllowed, PhotoImportError } from "@/app/lib/hcpPhotoImport";
 import { photoSyncStore, type SyncJob } from "@/app/lib/hcpPhotoSyncStore";
 import { localTimeParts } from "@/app/lib/photoUploadStorage";
-import { appendUploadLogRow } from "@/app/lib/uploadLog";
+import { appendUploadLogRow, findActiveSiteFolder } from "@/app/lib/uploadLog";
 import { buildCorrigoQueue } from "@/app/lib/corrigoSync";
 
 export const runtime = "nodejs";
@@ -38,8 +38,18 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
   }
   const addressId = hcpAddressKey(job);
   if (!addressId) return store.update(entry, "skipped", undefined, "no_hcp_service_address_key");
-  const folderId = await store.destination(addressId);
-  if (!folderId) return store.update(entry, "skipped", undefined, "destination_not_enabled", addressId);
+  const configuredFolderId = await store.destination(addressId);
+  if (configuredFolderId === "") {
+    return store.update(entry, "skipped", undefined, "destination_not_enabled", addressId);
+  }
+
+  const address = jobAddress(job);
+  const customer = jobCustomerName(job);
+  const serviceAddress = object(job.address);
+  const hasFullAddress = [serviceAddress.street, serviceAddress.city, serviceAddress.state, serviceAddress.zip]
+    .every(value => Boolean(text(value)));
+  const folderId = configuredFolderId ?? (hasFullAddress ? await findActiveSiteFolder(address, customer) : "");
+  if (!folderId) return store.update(entry, "skipped", undefined, "sites_destination_unresolved", addressId);
 
   if (!Array.isArray(job.attachments)) return retry(store, entry, "hcp_attachments_unavailable", addressId);
   const photos = job.attachments.map(value => inspectAttachment(value, entry.jobId)).filter(photo => photo.summary.isPhoto);
@@ -93,7 +103,7 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
     const logResult = await appendUploadLogRow({
       timestampISO: loggedAt.iso,
       serviceDate,
-      address: jobAddress(job),
+      address,
       siteId: folderId,
       addressFolderId: folderId,
       weekFolderName: batch.weekFolderName,
@@ -103,7 +113,7 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
       originalFilenames: batch.files.map(file => file.name),
       uploadedBy: "Housecall Pro",
       notes: `Automatically imported from HCP job ${entry.jobId}`,
-      customer: jobCustomerName(job),
+      customer,
       sourceId: `hcp:${entry.eventId}`,
     });
     if (logResult.route === "corrigo") {
