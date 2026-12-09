@@ -48,8 +48,14 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
   const serviceAddress = object(job.address);
   const hasFullAddress = [serviceAddress.street, serviceAddress.city, serviceAddress.state, serviceAddress.zip]
     .every(value => Boolean(text(value)));
-  const folderId = configuredFolderId ?? (hasFullAddress ? await findActiveSiteFolder(address, customer) : "");
-  if (!folderId) return store.update(entry, "skipped", undefined, "sites_destination_unresolved", addressId);
+  if (!configuredFolderId && !hasFullAddress) {
+    return store.update(entry, "skipped", undefined, "sites_address_incomplete", addressId);
+  }
+  const destination = configuredFolderId
+    ? { folderId: configuredFolderId, reason: "" }
+    : await findActiveSiteFolder(address);
+  const { folderId } = destination;
+  if (!folderId) return store.update(entry, "skipped", undefined, destination.reason, addressId);
 
   if (!Array.isArray(job.attachments)) return retry(store, entry, "hcp_attachments_unavailable", addressId);
   const photos = job.attachments.map(value => inspectAttachment(value, entry.jobId)).filter(photo => photo.summary.isPhoto);
