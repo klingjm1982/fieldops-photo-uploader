@@ -34,18 +34,77 @@ export function routeForCustomer(customer: string): CustomerRoute {
   return "unassigned";
 }
 
+async function readSiteRows(sheets: ReturnType<typeof google.sheets>, spreadsheetId: string) {
+  const sitesTab = process.env.GOOGLE_SITES_TAB || "Sites";
+  const response = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: `${sitesTab}!A:F`,
+  }, { timeout: 10_000 });
+  return response.data.values ?? [];
+}
+
+const SITE_ADDRESS_WORDS: Record<string, string> = {
+  north: "n", south: "s", east: "e", west: "w",
+  northeast: "ne", northwest: "nw", southeast: "se", southwest: "sw",
+  street: "st", road: "rd", avenue: "ave", boulevard: "blvd",
+  drive: "dr", lane: "ln", court: "ct", parkway: "pkwy", highway: "hwy",
+  circle: "cir", suite: "ste",
+};
+
+function normalizeSiteAddress(address: string) {
+  return address.normalize("NFKC").toLowerCase()
+    .replace(/\b(\d{5})-\d{4}$/, "$1")
+    .replace(/\./g, "")
+    .replace(/,/g, " ")
+    .trim()
+    .split(/\s+/)
+    .map(word => Object.hasOwn(SITE_ADDRESS_WORDS, word) ? SITE_ADDRESS_WORDS[word] : word)
+    .join(" ");
+}
+
+function matchSiteFolder(values: unknown[][], address: string, customer: string) {
+  const route = routeForCustomer(customer);
+  const key = normalizeSiteAddress(address);
+  if (route === "unassigned" || !/^\d+\S* .+ [a-z]{2} \d{5}$/.test(key)) return "";
+  const [headers = [], ...rows] = values;
+  const addressIndex = headerIndex(headers, ["address", "serviceAddress"]);
+  const folderIndex = headerIndex(headers, ["folderId", "addressFolderId", "driveFolderId"]);
+  const activeIndex = headerIndex(headers, ["active"]);
+  const customerIndex = headerIndex(headers, ["Client", "clientName", "customer"]);
+  if ([addressIndex, folderIndex, activeIndex, customerIndex].includes(-1)) {
+    throw new Error("The Sites tab is missing required destination columns.");
+  }
+  const matches = rows.filter(row =>
+    cell(row, activeIndex).toUpperCase() === "Y" &&
+    routeForCustomer(cell(row, customerIndex)) === route &&
+    normalizeSiteAddress(cell(row, addressIndex)) === key
+  );
+  if (matches.length !== 1) return "";
+  const folderId = cell(matches[0], folderIndex);
+  if (!/^[a-zA-Z0-9_-]{10,150}$/.test(folderId)) return "";
+  // The upload log also uses this ID to resolve the customer. Reject conflicting ownership.
+  const conflict = rows.some(row =>
+    cell(row, folderIndex) === folderId &&
+    (normalizeSiteAddress(cell(row, addressIndex)) !== key ||
+      routeForCustomer(cell(row, customerIndex)) !== route)
+  );
+  return conflict ? "" : folderId;
+}
+
+export async function findActiveSiteFolder(address: string, customer: string) {
+  const spreadsheetId = process.env.GOOGLE_SHEET_ID;
+  if (!spreadsheetId) throw new Error("Missing GOOGLE_SHEET_ID");
+  const sheets = await getSheetsClient();
+  return matchSiteFolder(await readSiteRows(sheets, spreadsheetId), address, customer);
+}
+
 async function customerForFolder(
   sheets: ReturnType<typeof google.sheets>,
   spreadsheetId: string,
   folderId: string
 ) {
   if (!folderId) return "";
-  const sitesTab = process.env.GOOGLE_SITES_TAB || "Sites";
-  const response = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: `${sitesTab}!A:F`,
-  });
-  const [headers = [], ...rows] = response.data.values ?? [];
+  const [headers = [], ...rows] = await readSiteRows(sheets, spreadsheetId);
   const folderIndex = headerIndex(headers, ["folderId", "addressFolderId", "driveFolderId"]);
   const customerIndex = headerIndex(headers, ["Client", "clientName", "customer"]);
   if (folderIndex < 0 || customerIndex < 0) return "";
