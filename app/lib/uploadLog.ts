@@ -56,16 +56,16 @@ function normalizeSiteAddress(address: string) {
     .replace(/\b(\d{5})-\d{4}$/, "$1")
     .replace(/\./g, "")
     .replace(/,/g, " ")
+    .replace(/\bbelt\s+line\b/g, "beltline")
     .trim()
     .split(/\s+/)
     .map(word => Object.hasOwn(SITE_ADDRESS_WORDS, word) ? SITE_ADDRESS_WORDS[word] : word)
     .join(" ");
 }
 
-function matchSiteFolder(values: unknown[][], address: string, customer: string) {
-  const route = routeForCustomer(customer);
+function matchSiteFolder(values: unknown[][], address: string) {
   const key = normalizeSiteAddress(address);
-  if (route === "unassigned" || !/^\d+\S* .+ [a-z]{2} \d{5}$/.test(key)) return "";
+  if (!/^\d+\S* .+ [a-z]{2} \d{5}$/.test(key)) return { folderId: "", reason: "sites_address_incomplete" };
   const [headers = [], ...rows] = values;
   const addressIndex = headerIndex(headers, ["address", "serviceAddress"]);
   const folderIndex = headerIndex(headers, ["folderId", "addressFolderId", "driveFolderId"]);
@@ -76,26 +76,28 @@ function matchSiteFolder(values: unknown[][], address: string, customer: string)
   }
   const matches = rows.filter(row =>
     cell(row, activeIndex).toUpperCase() === "Y" &&
-    routeForCustomer(cell(row, customerIndex)) === route &&
     normalizeSiteAddress(cell(row, addressIndex)) === key
   );
-  if (matches.length !== 1) return "";
+  if (matches.length === 0) return { folderId: "", reason: "sites_address_not_found" };
+  if (matches.length > 1) return { folderId: "", reason: "sites_address_ambiguous" };
   const folderId = cell(matches[0], folderIndex);
-  if (!/^[a-zA-Z0-9_-]{10,150}$/.test(folderId)) return "";
+  if (!/^[a-zA-Z0-9_-]{10,150}$/.test(folderId)) return { folderId: "", reason: "sites_folder_invalid" };
+  const route = routeForCustomer(cell(matches[0], customerIndex));
+  if (route === "unassigned") return { folderId: "", reason: "sites_client_unassigned" };
   // The upload log also uses this ID to resolve the customer. Reject conflicting ownership.
   const conflict = rows.some(row =>
     cell(row, folderIndex) === folderId &&
     (normalizeSiteAddress(cell(row, addressIndex)) !== key ||
       routeForCustomer(cell(row, customerIndex)) !== route)
   );
-  return conflict ? "" : folderId;
+  return conflict ? { folderId: "", reason: "sites_folder_conflict" } : { folderId, reason: "" };
 }
 
-export async function findActiveSiteFolder(address: string, customer: string) {
+export async function findActiveSiteFolder(address: string) {
   const spreadsheetId = process.env.GOOGLE_SHEET_ID;
   if (!spreadsheetId) throw new Error("Missing GOOGLE_SHEET_ID");
   const sheets = await getSheetsClient();
-  return matchSiteFolder(await readSiteRows(sheets, spreadsheetId), address, customer);
+  return matchSiteFolder(await readSiteRows(sheets, spreadsheetId), address);
 }
 
 async function customerForFolder(
