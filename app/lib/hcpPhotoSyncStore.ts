@@ -178,7 +178,8 @@ export function photoSyncStore() {
       if (!/^[a-zA-Z0-9_-]{1,160}$/.test(addressId)) return "";
       const config = await get(`${parent}/hcpPhotoDestinations/${addressId}`);
       const folderId = stringField(config?.fields, "folderId");
-      return config?.fields?.enabled?.booleanValue === true && /^[a-zA-Z0-9_-]{10,150}$/.test(folderId)
+      if (!config) return null;
+      return config.fields?.enabled?.booleanValue === true && /^[a-zA-Z0-9_-]{10,150}$/.test(folderId)
         ? folderId
         : "";
     },
