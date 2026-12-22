@@ -3,15 +3,12 @@ import { readServiceAccount } from "@/app/lib/googleServiceAccount";
 import {
   firstHeaderIndex,
   isValidWorkOrderValue,
-  parseSubCompanyOverrides,
   quoteSheetTitle,
-  subCompanyForSite,
   normalizeAddress,
-  workOrderColumnIndex,
   workOrderSiteListTab,
 } from "@/app/lib/siteSubCompanyOverrides";
 
-export type MonthlyStatus = "OK" | "LOW" | "MISSING";
+export type MonthlyStatus = "OK" | "LOW" | "MISSING" | "NO_SERVICE";
 
 export type MonthlyServiceRow = {
   month: string;
@@ -32,6 +29,8 @@ export type MonthlyServiceRow = {
 
 type SiteRow = {
   siteId: string;
+  locationNumber: string;
+  aliases: string[];
   folderId: string;
   address: string;
   clientName: string;
@@ -141,11 +140,30 @@ const MONTH_NAMES = [
 
 function monthNumberFromWorkOrderHeader(header: unknown) {
   const normalized = normalizeHeader(header);
+  if (MONTH_NAMES.includes(normalized)) return String(MONTH_NAMES.indexOf(normalized) + 1).padStart(2, "0");
   if (!normalized.includes("workorders") && !normalized.includes("wo")) return "";
 
   const monthIndex = MONTH_NAMES.findIndex((name) => normalized.includes(name));
   return monthIndex >= 0 ? String(monthIndex + 1).padStart(2, "0") : "";
 }
+
+function validFolderId(value: string) {
+  return isValidWorkOrderValue(value) && /^[A-Za-z0-9_-]{15,}$/.test(value);
+}
+
+function stateFromAddress(address: string) {
+  return address.toUpperCase().match(/\b([A-Z]{2})[ ,]+\d{5}\b/)?.[1] ?? "";
+}
+
+function isTake5(site: SiteRow) {
+  return /^(take\s*5(?: oil change)?|driven brands)$/i.test(site.clientName.trim());
+}
+
+// State-specific rules take precedence over the blanket monthly default.
+// Other states are determined from their actual work orders rather than assumed inactive.
+const STATE_SCHEDULE: Record<string, Record<string, number>> = {
+  "2026-12": { TX: 1, FL: 1, LA: 1, AZ: 1, GA: 0, SC: 0 },
+};
 
 function isSiteHeaderRow(siteId: string, address: string) {
   const normalizedSiteId = normalizeHeader(siteId);
@@ -301,7 +319,8 @@ function parseSites(rows: unknown[][]): SiteRow[] {
   const folderIdx = headerIndex(headers, ["folderId", "addressFolderId", "driveFolderId"], 1);
   const siteIdIdx = headerIndex(headers, ["siteId"], folderIdx);
   const activeIdx = headerIndex(headers, ["active", "isActive"], -1);
-  const clientIdx = headerIndex(headers, ["clientName", "client"], -1);
+  const clientIdx = headerIndex(headers, ["clientName", "client", "customer"], -1);
+  const locationIdx = headerIndex(headers, ["Location Number", "Site Number"], -1);
   const subCompanyIdx = headerIndex(
     headers,
     ["Subcontractor company", "subcontractorCompany", "subCompany", "subCompanyName", "market"],
@@ -327,7 +346,9 @@ function parseSites(rows: unknown[][]): SiteRow[] {
 
   return body
     .map((r) => {
-      const siteId = cell(r, siteIdIdx) || cell(r, folderIdx);
+      const locationNumber = cell(r, locationIdx);
+      const ids = [cell(r, siteIdIdx), cell(r, folderIdx)].filter(validFolderId);
+      const siteId = ids[0] || (isValidWorkOrderValue(locationNumber) ? `location:${locationNumber}` : "");
       const workOrdersByMonth = new Map<string, string>();
       for (const item of workOrderIndexes) {
         const workOrderNumber = cell(r, item.index);
@@ -338,7 +359,9 @@ function parseSites(rows: unknown[][]): SiteRow[] {
 
       return {
         siteId,
-        folderId: cell(r, folderIdx),
+        locationNumber,
+        aliases: ids,
+        folderId: validFolderId(cell(r, folderIdx)) ? cell(r, folderIdx) : "",
         address: cell(r, addressIdx),
         clientName: cell(r, clientIdx) || "Driven Brands",
         subCompany: cell(r, subCompanyIdx),
@@ -349,7 +372,7 @@ function parseSites(rows: unknown[][]): SiteRow[] {
         active: parseActive(cell(r, activeIdx)),
       };
     })
-    .filter((s) => s.siteId && s.address && s.active)
+    .filter((s) => s.siteId && s.address)
     .filter((s) => !isSiteHeaderRow(s.siteId, s.address));
 }
 
@@ -370,6 +393,8 @@ function parseLegacySites(rows: unknown[][]): SiteRow[] {
       const folderId = cell(row, folderIdx);
       return {
         siteId: folderId,
+        locationNumber: "",
+        aliases: [folderId],
         folderId,
         address,
         clientName: cell(row, clientIdx) || "Driven Brands",
@@ -381,24 +406,95 @@ function parseLegacySites(rows: unknown[][]): SiteRow[] {
         active: parseActive(cell(row, activeIdx)),
       };
     })
-    .filter((s) => s.siteId && s.address && s.active)
+    .filter((s) => validFolderId(s.siteId) && s.address)
     .filter((s) => !isSiteHeaderRow(s.siteId, s.address));
 }
 
+function siteKeys(site: SiteRow) {
+  return [
+    ...site.aliases.filter(validFolderId).map(id => `id:${id}`),
+    ...(site.locationNumber ? [`location:${site.locationNumber}`] : []),
+    ...(site.address ? [`address:${normalizeAddress(site.address)}`] : []),
+  ];
+}
+
 function mergeSiteRows(primary: SiteRow[], fallback: SiteRow[]) {
-  const byAddress = new Set(primary.map((site) => normalizeAddress(site.address)));
-  const bySiteId = new Set(primary.map((site) => site.siteId).filter(Boolean));
-  const merged = [...primary];
-
-  for (const site of fallback) {
-    const addressKey = normalizeAddress(site.address);
-    if (bySiteId.has(site.siteId) || byAddress.has(addressKey)) continue;
-    merged.push(site);
-    bySiteId.add(site.siteId);
-    byAddress.add(addressKey);
+  const merged: SiteRow[] = [];
+  const index = new Map<string, SiteRow>();
+  for (const [rows, legacy] of [[primary, false], [fallback, true]] as const) {
+    for (const site of rows) {
+      const keys = siteKeys(site);
+      const matches = new Set(keys.map(key => index.get(key)).filter((v): v is SiteRow => Boolean(v)));
+      // Do not merge two different location numbers on an ambiguous address.
+      const existing = matches.size === 1 ? [...matches][0] : undefined;
+      if (existing && (!site.locationNumber || !existing.locationNumber || site.locationNumber === existing.locationNumber)) {
+        existing.aliases = [...new Set([...existing.aliases, ...site.aliases])];
+        existing.locationNumber ||= site.locationNumber;
+        if (!validFolderId(existing.siteId) && validFolderId(site.siteId)) existing.siteId = site.siteId;
+        existing.folderId ||= site.folderId;
+        existing.subCompany ||= site.subCompany;
+        existing.subEmail ||= site.subEmail;
+        existing.subPrice ||= site.subPrice;
+        existing.expectedServices ||= site.expectedServices;
+        for (const [month, wo] of site.workOrdersByMonth) {
+          if (!existing.workOrdersByMonth.has(month)) existing.workOrdersByMonth.set(month, wo);
+        }
+        if (legacy) {
+          existing.active = existing.active && site.active;
+          if (site.clientName !== "Driven Brands") existing.clientName = site.clientName;
+        }
+        for (const key of [...keys, ...siteKeys(existing)]) index.set(key, existing);
+      } else {
+        merged.push(site);
+        for (const key of keys) if (!index.has(key)) index.set(key, site);
+      }
+    }
   }
-
   return merged;
+}
+
+function uniqueIndex<T>(entries: Iterable<[string, T]>) {
+  const result = new Map<string, T | null>();
+  for (const [key, value] of entries) {
+    if (!key) continue;
+    if (!result.has(key)) result.set(key, value);
+    else if (result.get(key) !== value) result.set(key, null);
+  }
+  return result;
+}
+
+function applyDecemberWorkOrders(sites: SiteRow[], rows: unknown[][]) {
+  const [headers = [], ...body] = rows;
+  const folderIdx = headerIndex(headers, ["Folder ID"], -1);
+  const numberIdx = headerIndex(headers, ["Site Number", "Location Number"], -1);
+  const woIdx = headerIndex(headers, ["WO Number", "Work Order Number"], -1);
+  const addressIdx = headerIndex(headers, ["Service Location", "Full Address"], -1);
+  if (woIdx < 0 || numberIdx < 0 || addressIdx < 0) throw new Error("December work order tab has unexpected headers.");
+  const byKey = uniqueIndex(sites.flatMap(site => siteKeys(site).map(key => [key, site] as [string, SiteRow])));
+  const result = new Map<string, string>();
+  for (const row of body) {
+    const wo = cell(row, woIdx);
+    const address = cell(row, addressIdx);
+    const number = cell(row, numberIdx);
+    const folder = cell(row, folderIdx);
+    if (!isValidWorkOrderValue(wo) || !address || !isValidWorkOrderValue(number)) continue;
+    let site = byKey.get(`location:${number}`) || (validFolderId(folder) && byKey.get(`id:${folder}`)) || byKey.get(`address:${normalizeAddress(address)}`);
+    if (!site) {
+      site = {
+        siteId: validFolderId(folder) ? folder : `location:${number}`,
+        locationNumber: number, aliases: validFolderId(folder) ? [folder] : [],
+        folderId: validFolderId(folder) ? folder : "", address, clientName: "Take5",
+        subCompany: "", subEmail: "", expectedServices: 1, subPrice: 0,
+        workOrdersByMonth: new Map(), active: true,
+      };
+      sites.push(site);
+      for (const key of siteKeys(site)) if (!byKey.has(key)) byKey.set(key, site);
+    }
+    if (validFolderId(folder) && !site.aliases.includes(folder)) site.aliases.push(folder);
+    result.set(wo, site.siteId);
+    site.workOrdersByMonth.set("12", wo);
+  }
+  return result;
 }
 
 function parseMonthlyExpectations(rows: unknown[][]) {
@@ -416,14 +512,14 @@ function parseMonthlyExpectations(rows: unknown[][]) {
     const expectedServices = parseNumber(cell(row, expectedIdx), -1);
     if (!month || expectedServices < 0) continue;
 
-    const normalizedSiteId = siteId && !["all", "default", "*"].includes(siteId.toLowerCase()) ? siteId : "*";
+    const normalizedSiteId = /^state:/i.test(siteId) ? `state:${siteId.slice(6).toUpperCase()}` : siteId && !["all", "default", "*"].includes(siteId.toLowerCase()) ? siteId : "*";
     expectations.set(`${month}::${normalizedSiteId}`, expectedServices);
   }
 
   return expectations;
 }
 
-function parseUploads(rows: unknown[][], timeZone: string) {
+function parseUploads(rows: unknown[][], timeZone: string, sites: SiteRow[], workOrders: Map<string, string>, decemberOrders: Map<string, string>) {
   const [maybeHeaders = [], ...remainingRows] = rows;
   const headers = hasHeader(maybeHeaders, ["timestamp", "timestampISO", "uploadedAt", "siteId"])
     ? maybeHeaders
@@ -437,6 +533,11 @@ function parseUploads(rows: unknown[][], timeZone: string) {
   const filenamesIdx = headerIndex(headers, ["originalFilenames", "originalFilename"], 7);
   const notesIdx = headerIndex(headers, ["notes"], 9);
   const serviceDateIdx = headerIndex(headers, ["serviceDate", "service date"], -1);
+  const addressIdx = headerIndex(headers, ["address", "siteAddress"], 1);
+  const workOrderIdx = headerIndex(headers, ["Work Orders", "workOrderNumber"], 18);
+  const byKey = uniqueIndex(sites.flatMap(site => siteKeys(site).map(key => [key, site] as [string, SiteRow])));
+  const byWorkOrder = uniqueIndex([...workOrders].map(([key, wo]) => [`${key.split("::")[0]}::${wo}`, key.split("::")[1]] as [string, string]));
+  for (const [wo, id] of decemberOrders) byWorkOrder.set(`2026-12::${wo}`, id);
   const groups = new Set<string>();
   const lastUploadByMonthSite = new Map<string, string>();
   const months = new Set<string>();
@@ -448,15 +549,22 @@ function parseUploads(rows: unknown[][], timeZone: string) {
       .toLowerCase();
     const hasPhotoEvidence =
       /\d+\s*file/.test(cell(r, countIdx).toLowerCase()) ||
-      Boolean(cell(r, linksIdx)) ||
-      Boolean(cell(r, filenamesIdx));
+      isValidWorkOrderValue(cell(r, linksIdx)) ||
+      isValidWorkOrderValue(cell(r, filenamesIdx));
     const isManualUpload = !hasPhotoEvidence || manualText.includes("manual") || manualText.includes("no photo");
     const parts = localDateParts(cell(r, timestampIdx), timeZone, isManualUpload);
     const serviceParts = dateOnlyParts(cell(r, serviceDateIdx)) ?? parts;
-    if (siteIds.length === 0 || !serviceParts) continue;
-
+    if (!serviceParts) continue;
+    // Explicit manual service entries are retained; blank or error-only rows aren't evidence.
+    if (!hasPhotoEvidence && !/\bmanual\b/.test(manualText)) continue;
+    const matched = new Set(siteIds.map(id => byKey.get(`id:${id}`)).filter((v): v is SiteRow => Boolean(v)));
+    const addressMatch = byKey.get(`address:${normalizeAddress(cell(r, addressIdx))}`);
+    const woSiteId = byWorkOrder.get(`${serviceParts.month}::${cell(r, workOrderIdx)}`);
+    const site = matched.size === 1 ? [...matched][0] : matched.size === 0 ? addressMatch : null;
+    const canonicalId = site?.siteId || (matched.size === 0 && woSiteId ? (byKey.get(`id:${woSiteId}`)?.siteId || woSiteId) : null);
+    if (!canonicalId) continue;
     months.add(serviceParts.month);
-    for (const siteId of siteIds) {
+    for (const siteId of [canonicalId]) {
       groups.add(`${serviceParts.month}::${siteId}::${serviceParts.date}`);
       const monthSiteKey = `${serviceParts.month}::${siteId}`;
       const currentLast = lastUploadByMonthSite.get(monthSiteKey);
@@ -493,7 +601,7 @@ function parseWorkOrders(rows: unknown[][]) {
     const siteId = cell(row, siteIdx);
     const workOrderNumber = cell(row, workOrderIdx);
     const active = parseActive(cell(row, activeIdx));
-    if (!month || !siteId || !workOrderNumber || !active) continue;
+    if (!month || !validFolderId(siteId) || !isValidWorkOrderValue(workOrderNumber) || !active) continue;
     workOrders.set(`${month}::${siteId}`, workOrderNumber);
   }
 
@@ -552,49 +660,61 @@ export async function refreshMonthlyServiceReport(
     parseSites(sitesResp.data.values ?? []),
     parseLegacySites(fallbackSitesResp.data.values ?? [])
   );
-  const subCompanyOverrides = parseSubCompanyOverrides(sitesResp.data.values ?? []);
   const expectations = parseMonthlyExpectations(expectationsResp.data.values ?? []);
-  const uploads = parseUploads(uploadsResp.data.values ?? [], timeZone);
   const workOrders = parseWorkOrders(workOrdersResp.data.values ?? []);
-  const availableMonths = Array.from(new Set([...uploads.months, currentMonth(timeZone)])).sort().reverse();
-  const reportMonths = monthParam ? [monthParam] : [availableMonths[0] ?? currentMonth(timeZone)];
+  const decemberOrders = new Map<string, string>();
+  const requestedMonth = monthParam || currentMonth(timeZone);
+  if (requestedMonth === "2026-12") {
+    const decemberResponse = await sheets.spreadsheets.values.get({
+      spreadsheetId, range: "'December Work Orders'!A:K",
+    });
+    for (const [wo, id] of applyDecemberWorkOrders(sites, decemberResponse.data.values ?? [])) decemberOrders.set(wo, id);
+  }
+  const uploads = parseUploads(uploadsResp.data.values ?? [], timeZone, sites, workOrders, decemberOrders);
+  const companyNames = new Map<string, string>();
+  for (const site of sites) {
+    const company = site.subCompany.trim().replace(/\s+/g, " ");
+    const key = company.toLowerCase();
+    if (!key) continue;
+    const current = companyNames.get(key);
+    if (!current || (current === current.toUpperCase() && company !== company.toUpperCase())) companyNames.set(key, company);
+  }
+  const availableMonths = Array.from(new Set([...uploads.months, ...[...workOrders.keys()].map(key => key.split("::")[0]), currentMonth(timeZone), requestedMonth])).sort().reverse();
+  const reportMonths = [requestedMonth];
 
   const summary: MonthlyServiceRow[] = reportMonths
     .flatMap((month) =>
       sites.flatMap((site) => {
         const monthWorkOrderNumber = site.workOrdersByMonth.get(month.slice(5, 7)) ?? "";
         const monthSiteKey = `${month}::${site.siteId}`;
-        const mappedWorkOrderNumber = workOrders.get(monthSiteKey) ?? "";
-        if (
-          workOrderColumnIndex(sitesResp.data.values?.[0] ?? [], month) >= 0 &&
-          !monthWorkOrderNumber &&
-          !mappedWorkOrderNumber
-        ) {
-          return [];
-        }
-
+        const mappedWorkOrderNumber = [site.siteId, ...site.aliases].map(id => workOrders.get(`${month}::${id}`)).find(Boolean) ?? "";
+        const workOrderNumber = month === "2026-12" ? monthWorkOrderNumber || mappedWorkOrderNumber : mappedWorkOrderNumber || monthWorkOrderNumber;
+        const take5 = isTake5(site);
+        const state = stateFromAddress(site.address);
+        const stateExpected = take5 ? (expectations.get(`${month}::state:${state}`) ?? STATE_SCHEDULE[month]?.[state]) : undefined;
         const completedServices = uploads.completedByMonthSite.get(monthSiteKey) ?? 0;
-        const expectedServices =
+        const scheduled = Boolean(workOrderNumber);
+        if (!site.active && !scheduled) return [];
+        const hasMonthColumn = (sitesResp.data.values?.[0] ?? []).some(h => monthNumberFromWorkOrderHeader(h) === month.slice(5, 7));
+        if (take5 && hasMonthColumn && !scheduled && stateExpected !== 0 && !completedServices) return [];
+        const expectedServices = stateExpected === 0 ? 0 :
           expectations.get(monthSiteKey) ??
-          expectations.get(`${month}::*`) ??
-          site.expectedServices;
+          stateExpected ??
+          (take5 ? expectations.get(`${month}::*`) ?? site.expectedServices :
+            site.expectedServices || expectations.get(`${month}::*`) || 0);
         const missingServices = Math.max(expectedServices - completedServices, 0);
         const subPrice = site.subPrice;
         const invoiceAmount = completedServices * subPrice;
-        const status: MonthlyStatus =
+        const status: MonthlyStatus = expectedServices === 0 ? "NO_SERVICE" :
           completedServices >= expectedServices ? "OK" : completedServices > 0 ? "LOW" : "MISSING";
 
         return {
           month,
           siteId: site.siteId,
-          workOrderNumber: mappedWorkOrderNumber || monthWorkOrderNumber,
+          workOrderNumber,
           address: site.address,
           clientName: site.clientName,
-          subCompany: subCompanyForSite(
-            subCompanyOverrides,
-            { folderId: site.folderId, siteId: site.siteId, address: site.address },
-            site.subCompany
-          ),
+          subCompany: companyNames.get(site.subCompany.trim().replace(/\s+/g, " ").toLowerCase()) || "",
           subEmail: site.subEmail,
           expectedServices,
           completedServices,
@@ -607,7 +727,7 @@ export async function refreshMonthlyServiceReport(
       })
     )
     .sort((a, b) => {
-      const statusOrder = { MISSING: 0, LOW: 1, OK: 2 };
+      const statusOrder = { MISSING: 0, LOW: 1, OK: 2, NO_SERVICE: 3 };
       return (
         b.month.localeCompare(a.month) ||
         statusOrder[a.status] - statusOrder[b.status] ||
