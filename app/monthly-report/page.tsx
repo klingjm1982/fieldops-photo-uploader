@@ -4,7 +4,7 @@ import Image from "next/image";
 import Link from "next/link";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 
-type MonthlyStatus = "OK" | "LOW" | "MISSING";
+type MonthlyStatus = "OK" | "LOW" | "MISSING" | "NO_SERVICE";
 
 type MonthlyServiceRow = {
   month: string;
@@ -107,6 +107,7 @@ const statusColors: Record<MonthlyStatus, { bg: string; text: string }> = {
   OK: { bg: "#dcfce7", text: "#166534" },
   LOW: { bg: "#fde68a", text: "#92400e" },
   MISSING: { bg: "#fee2e2", text: "#991b1b" },
+  NO_SERVICE: { bg: "#f1f5f9", text: "#475569" },
 };
 
 const metricColors: Record<string, { bg: string; border: string; text: string }> = {
@@ -207,7 +208,7 @@ function groupReminderRows(rows: MonthlyServiceRow[]) {
   for (const row of rows) {
     const to = String(row.subEmail || "").trim();
     const address = String(row.address || "").trim();
-    if (!to || !address) continue;
+    if (!to || !address || row.missingServices <= 0) continue;
 
     const subCompany = row.subCompany || "Subcontractor";
     const key = [to.toLowerCase(), subCompany.toLowerCase()].join("::");
@@ -326,20 +327,21 @@ export default function MonthlyReportPage() {
     const selectedSubs = new Set(selectedReminderSubCompanies);
     return filteredRows.filter(
       (row) =>
-        selected.has(rowKey(row)) &&
+        row.missingServices > 0 && selected.has(rowKey(row)) &&
         (selectedSubs.size === 0 || selectedSubs.has(row.subCompany))
     );
   }, [filteredRows, selectedReminderKeys, selectedReminderSubCompanies]);
 
   const reminderSubCompanies = useMemo(
-    () => unique(filteredRows.map((row) => row.subCompany)),
+    () => unique(filteredRows.filter(row => row.missingServices > 0).map((row) => row.subCompany)),
     [filteredRows]
   );
 
   const reminderSelectableRows = useMemo(() => {
-    if (selectedReminderSubCompanies.length === 0) return filteredRows;
+    const outstanding = filteredRows.filter(row => row.missingServices > 0);
+    if (selectedReminderSubCompanies.length === 0) return outstanding;
     const selectedSubs = new Set(selectedReminderSubCompanies);
-    return filteredRows.filter((row) => selectedSubs.has(row.subCompany));
+    return outstanding.filter((row) => selectedSubs.has(row.subCompany));
   }, [filteredRows, selectedReminderSubCompanies]);
 
   const selectedReminderGroups = useMemo(
@@ -351,7 +353,9 @@ export default function MonthlyReportPage() {
     return filteredRows.reduce(
       (acc, row) => {
         acc.expected += Number(row.expectedServices) || 0;
-        acc.completed += Number(row.completedServices) || 0;
+        acc.completed += Math.min(Number(row.completedServices) || 0, Number(row.expectedServices) || 0);
+        acc.visits += Number(row.completedServices) || 0;
+        if (row.expectedServices === 0) acc.noService += 1;
         acc.missing += Number(row.missingServices) || 0;
         acc.extra += Math.max((Number(row.completedServices) || 0) - (Number(row.expectedServices) || 0), 0);
         if (row.status === "OK") acc.ok += 1;
@@ -359,7 +363,7 @@ export default function MonthlyReportPage() {
         if (row.status === "MISSING") acc.missingSites += 1;
         return acc;
       },
-      { expected: 0, completed: 0, missing: 0, extra: 0, ok: 0, low: 0, missingSites: 0 }
+      { expected: 0, completed: 0, visits: 0, noService: 0, missing: 0, extra: 0, ok: 0, low: 0, missingSites: 0 }
     );
   }, [filteredRows]);
 
@@ -492,7 +496,7 @@ export default function MonthlyReportPage() {
     >();
 
     for (const row of filteredRows) {
-      if (!isValidWorkOrderNumber(row.workOrderNumber)) continue;
+      if (row.expectedServices <= 0 || !isValidWorkOrderNumber(row.workOrderNumber)) continue;
       const subCompanyName = row.subCompany || "Subcontractor";
       const to = String(row.subEmail || "").trim();
       const key = [to.toLowerCase(), subCompanyName.toLowerCase()].join("::");
@@ -812,6 +816,7 @@ export default function MonthlyReportPage() {
               <option value="OK">OK</option>
               <option value="LOW">LOW</option>
               <option value="MISSING">MISSING</option>
+              <option value="NO_SERVICE">No Service Scheduled</option>
             </select>
           </section>
 
@@ -986,7 +991,7 @@ export default function MonthlyReportPage() {
             <div style={{ flex: "1 1 260px" }}>
               <div style={{ fontWeight: 900 }}>Monthly Expected Services</div>
               <div style={{ color: "#64748b", fontSize: 13 }}>
-                Sets the default expected services for all active properties in {month}.
+                Sets the default for scheduled properties in {month}; state and property rules take precedence.
               </div>
             </div>
             <input
@@ -1023,9 +1028,12 @@ export default function MonthlyReportPage() {
             }}
           >
             {[
-              ["Properties", filteredRows.length],
+              ["Scheduled Properties", filteredRows.length - totals.noService],
+              ["No Service Scheduled", totals.noService],
               ["Expected Services", totals.expected],
-              ["Completed Services", totals.completed],
+              ["Required Services Completed", totals.completed],
+              ["Documented Service Visits", totals.visits],
+              ["Completion", totals.expected ? `${(100 * totals.completed / totals.expected).toFixed(1)}%` : "—"],
               ["Missing Services", totals.missing],
               ["Extra Services", totals.extra],
               ["OK Properties", totals.ok],
@@ -1105,7 +1113,7 @@ export default function MonthlyReportPage() {
                       <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.clientName}</td>
                       <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.subCompany}</td>
                       <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.properties}</td>
-                      <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.expectedServices}</td>
+                      <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.expectedServices || "No service scheduled"}</td>
                       <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.completedServices}</td>
                       <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>{row.missingServices}</td>
                       <td style={{ padding: 8, borderBottom: "1px solid #eef2f7" }}>
@@ -1160,7 +1168,8 @@ export default function MonthlyReportPage() {
                       <td style={{ padding: 12, borderBottom: "1px solid #eef2f7" }}>
                         <input
                           type="checkbox"
-                          checked={selectedReminderKeys.includes(key)}
+                          disabled={row.missingServices <= 0}
+                          checked={row.missingServices > 0 && selectedReminderKeys.includes(key)}
                           onChange={() => toggleReminder(row)}
                           aria-label={`Select reminder for ${row.address}`}
                         />
@@ -1180,7 +1189,7 @@ export default function MonthlyReportPage() {
                             fontSize: 12,
                           }}
                         >
-                          {row.status}
+                          {row.status === "NO_SERVICE" ? "No Service Scheduled" : row.status}
                         </span>
                       </td>
                       <td style={{ padding: 12, borderBottom: "1px solid #eef2f7", color: "#667085" }}>
