@@ -36,26 +36,33 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
     if (Date.parse(entry.completedAt) > completed) return retry(store, entry, "hcp_completion_not_visible");
     return store.update(entry, "superseded", undefined, "newer_completion_visible");
   }
-  const addressId = hcpAddressKey(job);
-  if (!addressId) return store.update(entry, "skipped", undefined, "no_hcp_service_address_key");
-  const configuredFolderId = await store.destination(addressId);
+  let addressId = hcpAddressKey(job);
+  // A job without an HCP address ID may still identify a site unambiguously.
+  // Only look up manually configured destinations for a genuine HCP address key.
+  const configuredFolderId = addressId ? await store.destination(addressId) : null;
   if (configuredFolderId === "") {
     return store.update(entry, "skipped", undefined, "destination_not_enabled", addressId);
   }
 
-  const address = jobAddress(job);
+  const sourceAddress = jobAddress(job);
   const customer = jobCustomerName(job);
   const serviceAddress = object(job.address);
-  const hasFullAddress = [serviceAddress.street, serviceAddress.city, serviceAddress.state, serviceAddress.zip]
+  const hasStreetCityState = [serviceAddress.street, serviceAddress.city, serviceAddress.state]
     .every(value => Boolean(text(value)));
-  if (!configuredFolderId && !hasFullAddress) {
-    return store.update(entry, "skipped", undefined, "sites_address_incomplete", addressId);
+  const hasZip = serviceAddress.zip != null && String(serviceAddress.zip).trim() !== "";
+  const hasFullAddress = hasStreetCityState && Boolean(text(serviceAddress.zip));
+  const canMatchMissingZip = hasStreetCityState && !hasZip;
+  if (!configuredFolderId && !hasFullAddress && !canMatchMissingZip) {
+    return store.update(entry, "skipped", undefined, addressId ? "sites_address_incomplete" : "no_hcp_service_address_key", addressId);
   }
   const destination = configuredFolderId
-    ? { folderId: configuredFolderId, reason: "" }
-    : await findActiveSiteFolder(address);
+    ? { folderId: configuredFolderId, reason: "", matchedAddress: undefined }
+    : await findActiveSiteFolder(sourceAddress, canMatchMissingZip ? customer : "");
   const { folderId } = destination;
   if (!folderId) return store.update(entry, "skipped", undefined, destination.reason, addressId);
+  // Preserve the verified canonical address and stable site identity for ZIP-less jobs.
+  const address = destination.matchedAddress || sourceAddress;
+  if (!addressId) addressId = `site_${folderId}`;
 
   if (!Array.isArray(job.attachments)) return retry(store, entry, "hcp_attachments_unavailable", addressId);
   const photos = job.attachments.map(value => inspectAttachment(value, entry.jobId)).filter(photo => photo.summary.isPhoto);

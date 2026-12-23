@@ -63,9 +63,21 @@ function normalizeSiteAddress(address: string) {
     .join(" ");
 }
 
-function matchSiteFolder(values: unknown[][], address: string) {
+type SiteFolderMatch = { folderId: string; reason: string; matchedAddress?: string };
+
+export function matchSiteFolder(values: unknown[][], address: string, missingZipCustomer = ""): SiteFolderMatch {
   const key = normalizeSiteAddress(address);
-  if (!/^\d+\S* .+ [a-z]{2} \d{5}$/.test(key)) return { folderId: "", reason: "sites_address_incomplete" };
+  const complete = /^\d+\S* .+ [a-z]{2} \d{5}$/.test(key);
+  // Only the HCP worker opts in, with a recognized customer and a street/city/state match.
+  // Never remove a supplied ZIP or use a partial/fuzzy street match.
+  const allowMissingZip = !complete && /^\d+\S* .+ [a-z]{2}$/.test(key) &&
+    routeForCustomer(missingZipCustomer) !== "unassigned";
+  if (!complete && !allowMissingZip) return { folderId: "", reason: "sites_address_incomplete" };
+  const sheetKey = (value: string) => {
+    const normalized = normalizeSiteAddress(value);
+    if (!/^\d+\S* .+ [a-z]{2} \d{5}$/.test(normalized)) return "";
+    return allowMissingZip ? normalized.replace(/ \d{5}$/, "") : normalized;
+  };
   const [headers = [], ...rows] = values;
   const addressIndex = headerIndex(headers, ["address", "serviceAddress"]);
   const folderIndex = headerIndex(headers, ["folderId", "addressFolderId", "driveFolderId"]);
@@ -76,7 +88,7 @@ function matchSiteFolder(values: unknown[][], address: string) {
   }
   const matches = rows.filter(row =>
     cell(row, activeIndex).toUpperCase() === "Y" &&
-    normalizeSiteAddress(cell(row, addressIndex)) === key
+    sheetKey(cell(row, addressIndex)) === key
   );
   if (matches.length === 0) return { folderId: "", reason: "sites_address_not_found" };
   if (matches.length > 1) return { folderId: "", reason: "sites_address_ambiguous" };
@@ -84,20 +96,25 @@ function matchSiteFolder(values: unknown[][], address: string) {
   if (!/^[a-zA-Z0-9_-]{10,150}$/.test(folderId)) return { folderId: "", reason: "sites_folder_invalid" };
   const route = routeForCustomer(cell(matches[0], customerIndex));
   if (route === "unassigned") return { folderId: "", reason: "sites_client_unassigned" };
+  if (allowMissingZip && route !== routeForCustomer(missingZipCustomer)) {
+    return { folderId: "", reason: "sites_customer_mismatch" };
+  }
+  const matchedAddress = cell(matches[0], addressIndex);
+  const fullKey = normalizeSiteAddress(matchedAddress);
   // The upload log also uses this ID to resolve the customer. Reject conflicting ownership.
   const conflict = rows.some(row =>
     cell(row, folderIndex) === folderId &&
-    (normalizeSiteAddress(cell(row, addressIndex)) !== key ||
+    (normalizeSiteAddress(cell(row, addressIndex)) !== fullKey ||
       routeForCustomer(cell(row, customerIndex)) !== route)
   );
-  return conflict ? { folderId: "", reason: "sites_folder_conflict" } : { folderId, reason: "" };
+  return conflict ? { folderId: "", reason: "sites_folder_conflict" } : { folderId, reason: "", matchedAddress };
 }
 
-export async function findActiveSiteFolder(address: string) {
+export async function findActiveSiteFolder(address: string, missingZipCustomer = "") {
   const spreadsheetId = process.env.GOOGLE_SHEET_ID;
   if (!spreadsheetId) throw new Error("Missing GOOGLE_SHEET_ID");
   const sheets = await getSheetsClient();
-  return matchSiteFolder(await readSiteRows(sheets, spreadsheetId), address);
+  return matchSiteFolder(await readSiteRows(sheets, spreadsheetId), address, missingZipCustomer);
 }
 
 async function customerForFolder(
