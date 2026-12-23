@@ -52,13 +52,35 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
   const hasZip = serviceAddress.zip != null && String(serviceAddress.zip).trim() !== "";
   const hasFullAddress = hasStreetCityState && Boolean(text(serviceAddress.zip));
   const canMatchMissingZip = hasStreetCityState && !hasZip;
-  if (!configuredFolderId && !hasFullAddress && !canMatchMissingZip) {
+  // December 22 Aledo was independently confirmed in HCP by its job ID, completion
+  // time, street/city/state, and unique active Sites row. Its API lacks usable
+  // service-address metadata; the override is restricted to this event only.
+  const aledoVerified = entry.jobId === "job_15b6caca060e4095ac3fc1ec84460e2d" &&
+    completed === Date.parse("2026-12-22T18:27:30.000Z") && !addressId;
+  const addressPart = (value: unknown) => text(value).toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (aledoVerified) {
+    // Never override a conflicting source field.
+    const conflict = [[serviceAddress.street, "805 N FM 1187"], [serviceAddress.city, "Aledo"],
+      [serviceAddress.state, "TX"], [serviceAddress.zip, "76008"]]
+      .some(([value, expected]) => Boolean(addressPart(value)) && addressPart(value) !== addressPart(expected));
+    if (conflict) return store.update(entry, "skipped", undefined, "verified_site_address_conflict");
+    console.info("HCP verified Aledo recovery: address metadata", {
+      jobId: entry.jobId, addressFields: Object.keys(serviceAddress).sort(),
+      hasStreetCityState, hasZip, hasCustomerName: Boolean(customer),
+    });
+  }
+  if (!configuredFolderId && !hasFullAddress && !canMatchMissingZip && !aledoVerified) {
     return store.update(entry, "skipped", undefined, "sites_address_incomplete", addressId);
   }
   const destination = configuredFolderId
     ? { folderId: configuredFolderId, reason: "", matchedAddress: undefined }
-    : await findActiveSiteFolder(sourceAddress, canMatchMissingZip ? customer : "");
+    : aledoVerified
+      ? await findActiveSiteFolder("805 N FM 1187, Aledo, TX, 76008")
+      : await findActiveSiteFolder(sourceAddress, canMatchMissingZip ? customer : "");
   const { folderId } = destination;
+  if (aledoVerified && folderId !== "13TEKO3IQoUWmK-e8mRNcjfN-AMwgtsiq") {
+    return store.update(entry, "skipped", undefined, "verified_site_folder_conflict");
+  }
   if (!folderId) return store.update(entry, "skipped", undefined, destination.reason, addressId);
   // Preserve the verified canonical address and stable site identity for ZIP-less jobs.
   const address = destination.matchedAddress || sourceAddress;

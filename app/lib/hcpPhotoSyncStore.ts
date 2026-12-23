@@ -197,6 +197,45 @@ export function photoSyncStore() {
           console.warn("December HCP address-key recovery scan could not finish.");
         }
       }
+      // Targeted December audit: retry only the verified Aledo event and the two
+      // no-photo completion events once, in case photos were attached later.
+      // Exact event IDs, job IDs, completed timestamps and terminal states are checked.
+      const auditCutoff = Date.parse("2026-12-23T21:22:00Z");
+      if (rows.length < 8 && Date.now() >= auditCutoff && Date.now() < recoveryEnd) {
+        const marker = "hcpAuditRetry20261223";
+        const markerName = `${parent}/hcpPhotoSyncControl/${marker}`;
+        const audit = [
+          { id: "9fbe254b5b2f651365d97c4e9d15bbd304c9f031c226432dcd913c308be02bba",
+            jobId: "job_15b6caca060e4095ac3fc1ec84460e2d", completedAt: "2026-12-22T18:27:30.000Z", status: "skipped", reason: "sites_address_incomplete" },
+          { id: "727b3d066c4354d499d527209c8addf02bd1404efe2193dde733f24f358d9c61",
+            jobId: "job_8e914c7560df453eb20aa8e1c00239c4", completedAt: "2026-12-17T22:41:02.000Z", status: "no_photos", reason: "" },
+          { id: "a885c754e84fff41add82b2d29a7e278cf4b9f434d9dd8f1728268f7d7616ea3",
+            jobId: "job_3b44cc2d436b40bfa7704f394fa620d0", completedAt: "2026-12-16T18:07:20.000Z", status: "no_photos", reason: "" },
+        ];
+        try {
+          if (!(await get(markerName))) {
+            const docs = await Promise.all(audit.map(({ id }) => get(`${parent}/${JOBS}/${id}`)));
+            const alreadyDue = new Set(rows.map(row => row.document?.name));
+            const candidates = docs.flatMap((document, i) => {
+              const target = audit[i];
+              const updatedAt = Date.parse(document?.fields?.updatedAt?.timestampValue ?? "");
+              if (!document?.name || alreadyDue.has(document.name) || document.fields?.dueAt ||
+                stringField(document.fields, "jobId") !== target.jobId ||
+                stringField(document.fields, "completedAt") !== target.completedAt ||
+                stringField(document.fields, "status") !== target.status ||
+                stringField(document.fields, "reason") !== target.reason ||
+                !(updatedAt < auditCutoff)) return [];
+              return [{ document }];
+            });
+            rows.push(...candidates.slice(0, 8 - rows.length));
+            if (candidates.length === 0) {
+              await create("hcpPhotoSyncControl", marker, { finishedAt: timestamp(Date.now()) });
+            }
+          }
+        } catch {
+          console.warn("December targeted HCP audit recovery could not finish.");
+        }
+      }
       return rows.flatMap(({ document }): SyncJob[] => {
         if (!document?.name) return [];
         const fields = document.fields ?? {};
