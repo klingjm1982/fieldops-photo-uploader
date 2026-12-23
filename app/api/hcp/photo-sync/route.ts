@@ -53,7 +53,7 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
   const hasFullAddress = hasStreetCityState && Boolean(text(serviceAddress.zip));
   const canMatchMissingZip = hasStreetCityState && !hasZip;
   if (!configuredFolderId && !hasFullAddress && !canMatchMissingZip) {
-    return store.update(entry, "skipped", undefined, addressId ? "sites_address_incomplete" : "no_hcp_service_address_key", addressId);
+    return store.update(entry, "skipped", undefined, "sites_address_incomplete", addressId);
   }
   const destination = configuredFolderId
     ? { folderId: configuredFolderId, reason: "", matchedAddress: undefined }

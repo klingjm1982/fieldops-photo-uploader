@@ -159,6 +159,44 @@ export function photoSyncStore() {
       // The REST endpoint returns an array. The generated client type describes one row.
       if (!Array.isArray(response.data)) throw new Error("Unexpected Firestore queue response.");
       const rows: firestore_v1.Schema$RunQueryResponse[] = response.data;
+      // One-time, December-only recovery of jobs skipped by the old mandatory address-key rule.
+      // The worker already holds the normal lease; these entries use the same file reservations
+      // and completion-event source IDs as all other jobs.
+      const recoveryStart = Date.parse("2026-12-01T06:00:00Z");
+      const recoveryEnd = Date.parse("2027-01-01T06:00:00Z");
+      if (rows.length < 8 && Date.now() < recoveryEnd) {
+        const marker = "hcpAddressRecovery202612";
+        const markerName = `${parent}/hcpPhotoSyncControl/${marker}`;
+        try {
+          if (!(await get(markerName))) {
+            const recovery = await documents.runQuery({
+              parent,
+              requestBody: { structuredQuery: {
+                from: [{ collectionId: JOBS }],
+                where: { fieldFilter: { field: { fieldPath: "reason" }, op: "EQUAL",
+                  value: string("no_hcp_service_address_key") } },
+                limit: 100,
+              } },
+            });
+            if (Array.isArray(recovery.data)) {
+              const alreadyDue = new Set(rows.map(row => row.document?.name));
+              const candidates = (recovery.data as firestore_v1.Schema$RunQueryResponse[]).filter(({ document }) => {
+                const completed = Date.parse(stringField(document?.fields, "completedAt"));
+                return Boolean(document?.name) && !alreadyDue.has(document?.name) &&
+                  stringField(document?.fields, "status") === "skipped" &&
+                  !document?.fields?.dueAt && completed >= recoveryStart && completed < recoveryEnd;
+              });
+              rows.push(...candidates.slice(0, 8 - rows.length));
+              if (candidates.length === 0 && recovery.data.length < 100) {
+                await create("hcpPhotoSyncControl", marker, { finishedAt: timestamp(Date.now()) });
+              }
+            }
+          }
+        } catch {
+          // Never interrupt the ordinary photo-sync queue if recovery metadata is unavailable.
+          console.warn("December HCP address-key recovery scan could not finish.");
+        }
+      }
       return rows.flatMap(({ document }): SyncJob[] => {
         if (!document?.name) return [];
         const fields = document.fields ?? {};
