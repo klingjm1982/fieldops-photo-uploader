@@ -16,9 +16,20 @@ type Site = {
 
 // Vercel rejects oversized request bodies before the upload handler can run.
 // One prepared photo per request keeps multi-photo selections reliable on phones.
-const MAX_FILES_PER_UPLOAD_REQUEST = 1;
 const MAX_PREPARED_FILE_BYTES = 3_500_000;
 const IMAGE_PREP_TIMEOUT_MS = 20000;
+const UPLOAD_ATTEMPTS = 3;
+const UPLOAD_TIMEOUT_MS = 135_000;
+
+class UploadFailure extends Error {
+  constructor(message: string, readonly stage: "preparation" | "network" | "response" | "size", readonly retryable: boolean) {
+    super(message);
+  }
+}
+
+function delay(ms: number) {
+  return new Promise<void>(resolve => setTimeout(resolve, ms));
+}
 const HEIC_EXT_RE = /\.(heic|heif)$/i;
 
 function errorMessage(error: unknown) {
@@ -79,6 +90,10 @@ export default function Page() {
   const [routeReturnUrl, setRouteReturnUrl] = useState("");
   const [routeCompletion, setRouteCompletion] = useState<{ crewId: string; date: string; stopKey: string } | null>(null);
 
+  const [pendingCount, setPendingCount] = useState(0);
+  const pendingFiles = useRef<File[]>([]);
+  const batchConfirmed = useRef(0);
+  const uploadingRef = useRef(false);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const libraryInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -161,6 +176,9 @@ export default function Page() {
 
   // ---------- Reset workflow ----------
   function resetForm() {
+    pendingFiles.current = [];
+    batchConfirmed.current = 0;
+    setPendingCount(0);
     setSelected(null);
     setQuery("");
     setServiceDate(todayInputValue());
@@ -223,71 +241,130 @@ export default function Page() {
     return new File([blob], file.name.replace(/\.\w+$/, ".jpg"), { type: "image/jpeg" });
   }
 
-  async function uploadChunk(files: File[], onPrepared: () => void) {
-    const form = new FormData();
-
-    for (const f of files) {
-      let optimized = await compressImage(f, 1400, 0.68);
+  // The same prepared request is used across automatic retries. The server keys
+  // photos by site, service date and content, so a lost response does not require a new copy.
+  async function uploadPhoto(file: File) {
+    setStage("preparing");
+    let optimized: File;
+    try {
+      optimized = await compressImage(file, 1400, 0.68);
       if (optimized.size > MAX_PREPARED_FILE_BYTES && !isHeicFile(optimized)) {
         optimized = await compressImage(optimized, 1200, 0.55);
       }
-      if (optimized.size > MAX_PREPARED_FILE_BYTES) {
-        throw new Error(
-          `${f.name || "This photo"} is too large to upload. Try taking it again with a lower camera resolution or use Most Compatible camera format.`
-        );
-      }
-      form.append("files", optimized);
-      onPrepared();
+    } catch (error) {
+      throw new UploadFailure(errorMessage(error), "preparation", false);
     }
-
+    if (optimized.size > MAX_PREPARED_FILE_BYTES || optimized.size === 0) {
+      throw new UploadFailure(
+        `${file.name || "This photo"} is empty or too large. Choose a smaller JPEG or use Most Compatible camera format.`,
+        "size", false
+      );
+    }
+    const form = new FormData();
+    form.append("files", optimized);
     form.append("siteId", selected?.siteId ?? "");
     form.append("folderId", selected?.folderId ?? "");
     form.append("displayName", selected?.displayName ?? "");
     form.append("customer", selected?.clientName || selected?.subCompany || "");
     form.append("serviceDate", serviceDate);
-
     setStage("uploading");
 
-    const res = await fetch("/api/upload", {
-      method: "POST",
-      body: form,
-    });
-
-    const json = await res.json().catch(() => ({}));
-    if (res.status === 413) {
-      throw new Error("This photo is too large to upload. Try a lower-resolution photo or use Most Compatible camera format.");
+    let lastError: UploadFailure = new UploadFailure("Upload was not confirmed.", "network", true);
+    for (let attempt = 1; attempt <= UPLOAD_ATTEMPTS; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
+      try {
+        const res = await fetch("/api/upload", { method: "POST", body: form, signal: controller.signal });
+        const json = await res.json().catch(() => null);
+        if (res.status === 413) {
+          throw new UploadFailure("This photo is too large. Choose a smaller JPEG or use Most Compatible camera format.", "size", false);
+        }
+        if (!res.ok) {
+          throw new UploadFailure(
+            typeof json?.message === "string" ? json.message : `Upload failed (HTTP ${res.status})`,
+            "response", res.status === 408 || res.status === 429 || res.status >= 500
+          );
+        }
+        // Never infer success from an HTTP 200 or from the selected file count.
+        if (json?.ok !== true || json?.sheet?.logged !== true || json?.count !== 1 ||
+            !Array.isArray(json.files) || json.files.length !== 1 ||
+            typeof json.files[0]?.driveFileId !== "string" || !json.files[0].driveFileId ||
+            json.serviceDate !== serviceDate ||
+            json.routedTo?.addressFolderId !== selected?.folderId) {
+          throw new UploadFailure("Server did not confirm both Drive and the upload log. Retry the same photo.", "response", true);
+        }
+        return;
+      } catch (error) {
+        lastError = error instanceof UploadFailure ? error
+          : new UploadFailure("Connection interrupted before upload confirmation.", "network", true);
+        if (!lastError.retryable || attempt === UPLOAD_ATTEMPTS) throw lastError;
+        setUploadMsg(`Retrying ${file.name || "photo"} (${attempt + 1}/${UPLOAD_ATTEMPTS}). Keep this page open.`);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+      await delay(attempt * 1500);
     }
-    if (!res.ok) throw new Error(json?.message ?? `Upload failed (HTTP ${res.status})`);
-
-    return Number(json.count ?? files.length);
+    throw lastError;
   }
 
-  // ---------- Upload many selected files in Android-friendly chunks ----------
-  async function handleBatchUpload(files: File[]) {
-    if (!selected?.folderId) {
-      setUploadMsg("Select a site first.");
+  function reportClientFailure(file: File, error: unknown) {
+    const stage = error instanceof UploadFailure ? error.stage : "network";
+    // Server-side response failures are already recorded; client diagnostics cover
+    // local preparation, body-size rejection and connectivity / missing receipts.
+    void fetch("/api/upload", {
+      method: "POST", headers: { "Content-Type": "application/json" }, keepalive: true,
+      body: JSON.stringify({
+        type: "client-upload-error", stage, message: errorMessage(error).slice(0, 500),
+        folderId: selected?.folderId, siteId: selected?.siteId,
+        address: selected?.displayName, serviceDate, filename: file.name,
+      }),
+    }).catch(() => undefined);
+  }
+
+  // Keep only unconfirmed originals in memory so Retry does not require picking
+  // the same 15–25 photos again or retransmitting already confirmed files.
+  async function handleBatchUpload(files: File[], retry = false) {
+    if (uploadingRef.current) return;
+    if (!selected?.folderId || !serviceDate) {
+      setUploadMsg("Select a site and actual service date first.");
       return;
     }
-
+    if (!retry) {
+      batchConfirmed.current = 0;
+      pendingFiles.current = files;
+      setUploadedCount(0);
+      setTotalToUpload(files.length);
+    }
+    const expectedTotal = batchConfirmed.current + files.length;
+    uploadingRef.current = true;
     setUploading(true);
     setUploadMsg(`Preparing ${files.length} photo(s). Keep this page open.`);
-    setUploadedCount(0);
-    setTotalToUpload(files.length);
     setStage("preparing");
 
+    const failed: File[] = [];
+    let firstError = "";
     try {
-      let uploadedTotal = 0;
-
-      for (let i = 0; i < files.length; i += MAX_FILES_PER_UPLOAD_REQUEST) {
-        const chunk = files.slice(i, i + MAX_FILES_PER_UPLOAD_REQUEST);
-        const uploadedInChunk = await uploadChunk(chunk, () => {
-          setUploadedCount((c) => c + 1);
-          setUploadMsg("Preparing photos. Keep this page open.");
-        });
-        uploadedTotal += uploadedInChunk;
+      for (const file of files) {
+        try {
+          await uploadPhoto(file);
+          batchConfirmed.current += 1;
+          setUploadedCount(batchConfirmed.current);
+          setUploadMsg(`Confirmed ${batchConfirmed.current} of ${expectedTotal} photos. Keep this page open.`);
+        } catch (error) {
+          failed.push(file);
+          firstError ||= errorMessage(error);
+          reportClientFailure(file, error);
+        }
+      }
+      pendingFiles.current = failed;
+      setPendingCount(failed.length);
+      if (failed.length) {
+        setUploadMsg(`❌ ${batchConfirmed.current} of ${expectedTotal} photos confirmed; ${failed.length} not confirmed. ${firstError} Keep this page open and retry failed photos. Do not delete your originals.`);
+        return;
       }
 
-      setUploadMsg(`✅ Uploaded ${uploadedTotal} photo(s)`);
+      const uploadedTotal = batchConfirmed.current;
+      setUploadMsg(`✅ Upload complete — ${uploadedTotal}/${expectedTotal} photos confirmed in Drive and the upload log. Receipt: ${selected.displayName} | Service date: ${serviceDate}`);
       if (routeCompletion) {
         markRouteStopComplete(routeCompletion.crewId, routeCompletion.date, routeCompletion.stopKey);
         const progressBody = JSON.stringify({
@@ -297,27 +374,18 @@ export default function Page() {
           photoCount: uploadedTotal,
         });
         if (navigator.sendBeacon) {
-          navigator.sendBeacon(
-            "/api/route-progress",
-            new Blob([progressBody], { type: "application/json" })
-          );
+          navigator.sendBeacon("/api/route-progress", new Blob([progressBody], { type: "application/json" }));
         } else {
           void fetch("/api/route-progress", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: progressBody,
-            keepalive: true,
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: progressBody, keepalive: true,
           }).catch(() => undefined);
         }
       }
-    } catch (e: unknown) {
-      console.error(e);
-      setUploadMsg(`❌ ${errorMessage(e) || "Upload failed"}`);
     } finally {
+      uploadingRef.current = false;
       setUploading(false);
       setStage("idle");
-
-      // Clear inputs so selecting the same images twice triggers change
       if (cameraInputRef.current) cameraInputRef.current.value = "";
       if (libraryInputRef.current) libraryInputRef.current.value = "";
     }
@@ -334,7 +402,8 @@ export default function Page() {
     await handleBatchUpload(files);
   }
 
-  const actionDisabled = !selected || uploading;
+  const formLocked = uploading || pendingCount > 0;
+  const actionDisabled = !selected || formLocked;
   const pickerLabelStyle: React.CSSProperties = {
     position: "relative",
     display: "inline-flex",
@@ -403,6 +472,7 @@ export default function Page() {
 
           <input
             value={query}
+            disabled={formLocked}
             onChange={(e) => {
               setQuery(e.target.value);
               setSelected(null);
@@ -435,6 +505,7 @@ export default function Page() {
                 <button
                   key={s.siteId}
                   type="button"
+                  disabled={formLocked}
                   onClick={() => {
                     setSelected(s);
                     setQuery(s.displayName);
@@ -516,6 +587,7 @@ export default function Page() {
           <input
             type="date"
             value={serviceDate}
+            disabled={formLocked}
             onChange={(e) => setServiceDate(e.target.value)}
             max={todayInputValue()}
             style={{
@@ -575,7 +647,7 @@ export default function Page() {
 
             <p style={{ margin: "10px 0 0", color: "#374151", fontSize: 13 }}>
               On Android, use Photo Library to select several saved photos at once. Camera usually
-              captures one new photo at a time.
+              captures one new photo at a time. Photos are sent individually; wait for the confirmed receipt before closing this page.
             </p>
 
             {!selected && (
@@ -586,13 +658,25 @@ export default function Page() {
 
             {uploading && totalToUpload > 0 && (
               <p style={{ marginTop: 10 }}>
-                {stage === "preparing" ? "Preparing…" : "Uploading…"} {uploadedCount}/{totalToUpload}
+                {stage === "preparing" ? "Preparing next photo…" : "Uploading…"} {uploadedCount}/{totalToUpload} confirmed
               </p>
             )}
 
             {uploadMsg && (
               <div style={{ marginTop: 10 }}>
-                <p>{uploadMsg}</p>
+                <p role="status" aria-live="polite">{uploadMsg}</p>
+                {!uploading && pendingCount > 0 && (
+                  <button type="button" onClick={() => void handleBatchUpload([...pendingFiles.current], true)}
+                    style={{ padding: "10px 16px", borderRadius: 10, background: "#172033", color: "#fff", fontWeight: 800, border: 0 }}>
+                    Retry {pendingCount} unconfirmed photo(s)
+                  </button>
+                )}
+                {!uploading && uploadMsg.startsWith("✅") && (
+                  <button type="button" onClick={() => void navigator.clipboard?.writeText(uploadMsg).catch(() => undefined)}
+                    style={{ marginRight: 8, padding: "10px 16px", borderRadius: 10, border: "1px solid #ddd", background: "white" }}>
+                    Copy receipt
+                  </button>
+                )}
 
                 {!uploading && (
                   <button
@@ -610,7 +694,7 @@ export default function Page() {
                       cursor: "pointer",
                     }}
                   >
-                    {routeReturnUrl && uploadMsg.startsWith("✅") ? "Go to next route stop" : "Continue"}
+                    {pendingCount > 0 ? "Start over (keep originals)" : routeReturnUrl && uploadMsg.startsWith("✅") ? "Go to next route stop" : "Continue"}
                   </button>
                 )}
               </div>
