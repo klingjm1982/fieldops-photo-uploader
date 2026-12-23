@@ -170,10 +170,17 @@ export async function appendUploadLogRow(params: {
   if (params.sourceId) {
     const existing = await sheets.spreadsheets.values.get({
       spreadsheetId: sheetId,
-      range: `${tab}!J2:J`,
+      range: `${tab}!${params.sourceId.startsWith("manual-") ? "G2:J" : "J2:J"}`,
     });
     const marker = `[source:${params.sourceId}]`;
-    if ((existing.data.values ?? []).some(row => String(row[0] ?? "").includes(marker))) {
+    const manual = params.sourceId.startsWith("manual-");
+    const previous = (existing.data.values ?? []).find(row => String(row[manual ? 3 : 0] ?? "").includes(marker));
+    if (previous) {
+      // A retry must confirm the very same Drive file, not a replacement whose
+      // link differs from the existing log row (e.g. a deleted original).
+      if (manual && !params.driveFileIds.every(id => String(previous[0] ?? "").includes("/d/" + id + "/"))) {
+        throw new Error("Upload key exists with a different Drive link; reconciliation required");
+      }
       return { appended: false, customer, route, matchedByFolderId: Boolean(matchedCustomer) };
     }
   }
@@ -208,4 +215,60 @@ export async function appendUploadLogRow(params: {
     ]] },
   });
   return { appended: true, customer, route, matchedByFolderId: Boolean(matchedCustomer) };
+}
+
+
+// Durable operational failures, independent of Vercel's short runtime-log retention.
+// This is intentionally a separate tab so an error cannot be mistaken for a service.
+export async function recordUploadError(params: {
+  stage: string;
+  message: string;
+  address?: string;
+  siteId?: string;
+  folderId?: string;
+  serviceDate?: string;
+  filename?: string;
+  sourceId?: string;
+  driveFileId?: string;
+}) {
+  const safe = (value: string | undefined, max = 500) => String(value ?? "").slice(0, max);
+  const row = [
+    new Date().toISOString(), safe(params.stage, 50), safe(params.address),
+    safe(params.siteId, 150), safe(params.folderId, 150), safe(params.serviceDate, 30),
+    safe(params.filename, 250), safe(params.sourceId, 100), safe(params.driveFileId, 150),
+    safe(params.message, 1000),
+  ];
+  // Keep a structured fallback if Sheets is down, without logging photo bytes or credentials.
+  console.error("Photo upload event", JSON.stringify({ stage: row[1], siteId: row[3], serviceDate: row[5], sourceId: row[7], driveFileId: row[8], message: row[9] }));
+  try {
+    const spreadsheetId = process.env.GOOGLE_SHEET_ID;
+    if (!spreadsheetId) throw new Error("Missing GOOGLE_SHEET_ID");
+    const sheets = await getSheetsClient();
+    const tab = "UploadErrors";
+    const opts = { timeout: 8_000 };
+    const meta = await sheets.spreadsheets.get({ spreadsheetId, fields: "sheets(properties(title))" }, opts);
+    if (!meta.data.sheets?.some(s => s.properties?.title === tab)) {
+      try {
+        await sheets.spreadsheets.batchUpdate({
+          spreadsheetId,
+          requestBody: { requests: [{ addSheet: { properties: { title: tab, gridProperties: { frozenRowCount: 1, columnCount: 10 } } } }] },
+        }, opts);
+      } catch (error) {
+        const fresh = await sheets.spreadsheets.get({ spreadsheetId, fields: "sheets(properties(title))" }, opts);
+        if (!fresh.data.sheets?.some(s => s.properties?.title === tab)) throw error;
+      }
+    }
+    await sheets.spreadsheets.values.update({
+      spreadsheetId, range: `${tab}!A1:J1`, valueInputOption: "RAW",
+      requestBody: { values: [["Timestamp UTC", "Stage", "Address", "Site ID", "Address Folder ID", "Service date", "Filename", "Upload key", "Drive file ID", "Error"]] },
+    }, opts);
+    await sheets.spreadsheets.values.append({
+      spreadsheetId, range: `${tab}!A:J`, valueInputOption: "RAW", insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [row] },
+    }, opts);
+    return true;
+  } catch {
+    console.error("UploadErrors persistence unavailable; see structured Photo upload event above.");
+    return false;
+  }
 }
