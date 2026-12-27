@@ -2,7 +2,6 @@ import { NextResponse, after } from "next/server";
 import { Readable } from "stream";
 import { createHash } from "node:crypto";
 import sgMail from "@sendgrid/mail";
-import { buildCorrigoQueue } from "@/app/lib/corrigoSync";
 import { appendUploadLogRow, recordUploadError, findActiveSiteFolder } from "@/app/lib/uploadLog";
 import {
   datePartsFromServiceDate,
@@ -172,12 +171,7 @@ export async function POST(req: Request) {
       }
     }
 
-    // Preserve the existing sequential Corrigo queue build. It is downstream of
-    // confirmed Drive/Sheets writes, so a queue error never invalidates a receipt.
-    if (confirmed.length && routingDestination === "corrigo") {
-      try { await buildCorrigoQueue(serviceDate.slice(0, 7)); }
-      catch (error) { await recordUploadError({ ...context, sourceId: confirmed[0].sourceId, driveFileId: confirmed[0].driveFileId, stage: "corrigo", message: errorMessage(error) }); }
-    }
+    // The scheduled morning queue builder groups confirmed Drive/Sheets writes.
     // Email is optional and does not block a confirmed receipt.
     if (newlyLogged.length) {
       const finalContext = { ...context, sourceId: newlyLogged[0].sourceId, driveFileId: newlyLogged[0].driveFileId };
