@@ -132,7 +132,7 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
     return store.update(entry, "recheck", Date.now() + 10 * MINUTE, "", addressId);
   }
   if (entry.imported.length) {
-    const batch = await importedHcpPhotoBatch({ keys: entry.imported, folderId, serviceDate });
+    const batch = await importedHcpPhotoBatch({ keys: entry.imported, folderId, serviceDate, readReservation: store.readReservation });
     const loggedAt = localTimeParts(new Date(), process.env.SERVICE_TIME_ZONE || "America/Chicago");
     await appendUploadLogRow({
       timestampISO: loggedAt.iso,

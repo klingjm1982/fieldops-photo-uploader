@@ -1,6 +1,7 @@
 import { NextResponse, after } from "next/server";
 import { Readable } from "stream";
-import { createHash } from "node:crypto";
+import { findOrCreateNamedPhoto, NAMED_PHOTO_FIELDS, originalPhotoNameKey, photoNameScope } from "@/app/lib/photoNameDedup";
+import { photoSyncStore } from "@/app/lib/hcpPhotoSyncStore";
 import sgMail from "@sendgrid/mail";
 import { appendUploadLogRow, recordUploadError, findActiveSiteFolder } from "@/app/lib/uploadLog";
 import {
@@ -22,7 +23,7 @@ function errorMessage(error: unknown) {
     .replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 1000);
 }
 
-type ReceiptFile = { driveFileId: string; webViewLink: string; originalFilename: string; sourceId: string };
+type ReceiptFile = { driveFileId: string; webViewLink: string; originalFilename: string; sourceId: string; duplicate: boolean };
 type Context = Parameters<typeof recordUploadError>[0];
 
 async function sendUploadEmail(params: { to: string; from: string; subject: string; text: string }) {
@@ -63,6 +64,7 @@ export async function POST(req: Request) {
   try {
     const form = await req.formData();
     const files = form.getAll("files").filter((value) => value instanceof File) as File[];
+    const suppliedOriginals = form.getAll("originalFilenames");
     const single = form.get("file");
     if (!files.length && single instanceof File) files.push(single);
     const folderId = String(form.get("folderId") ?? "").trim();
@@ -85,6 +87,7 @@ export async function POST(req: Request) {
     }
 
     const drive = await getDriveClient(25_000);
+    const reserve = photoSyncStore().reserve;
     context.stage = "weekly-folder";
     const weekName = weekFolderName(serviceParts);
     const weekFolderId = await findOrCreateWeeklySubfolder(drive, folderId, weekName);
@@ -95,7 +98,7 @@ export async function POST(req: Request) {
     const newlyLogged: ReceiptFile[] = [];
     let firstFailure: { message: string; status: number } | undefined;
 
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
       let event: Context = { ...context, filename: file.name, stage: "preparation" };
       try {
         if (file.size > MAX_PHOTO_BYTES || file.size === 0) {
@@ -103,36 +106,34 @@ export async function POST(req: Request) {
           await recordUploadError({ ...event, message: "Empty or oversized prepared photo" });
           continue;
         }
-        // Stable across network retries and selecting the identical original again.
-        // Scope by property and actual service day to preserve legitimate later visits.
-        const hash = createHash("sha256");
-        hash.update(JSON.stringify([folderId, serviceDate, file.name]));
-        hash.update(Buffer.from(await file.arrayBuffer()));
-        const sourceId = "manual-" + hash.digest("hex");
-        event = { ...event, stage: "drive", sourceId };
-        const existing = await drive.files.list({
-          q: `trashed=false and '${weekFolderId}' in parents and appProperties has { key='uploadKey' and value='${sourceId}' }`,
-          fields: "files(id,webViewLink,createdTime,appProperties)",
-          pageSize: 100,
-          supportsAllDrives: true, includeItemsFromAllDrives: true,
-          orderBy: "createdTime",
-        });
+        // Preserve the initial name even after phone compression/HEIC conversion.
+        const supplied = suppliedOriginals.length === files.length ? suppliedOriginals[index] : undefined;
+        const originalName = typeof supplied === "string" && originalPhotoNameKey(supplied) ? supplied : file.name;
+        const nameScope = photoNameScope(folderId, serviceDate, originalName);
+        let sourceId = "manual-" + nameScope;
+        event = { ...event, filename: originalName, stage: "drive", sourceId };
         const prepared = await prepareUploadFile(file);
         const original = prepared.finalOriginalName;
-        const originalFilename = prepared.originalName === original ? original : `${prepared.originalName} -> ${original}`;
-        let stored = existing.data.files?.find(item => Boolean(item.id));
-        if (!stored) {
-          const finalName = `${serviceDate}_uploaded-${now.fileStamp}_${original.replace(/[^\w.\-]+/g, "_")}`;
-          const created = await drive.files.create({
-            requestBody: {
-              name: finalName, parents: [weekFolderId],
-              appProperties: { uploadKey: sourceId, uploadLogState: "pending", uploadedAt: now.iso, serviceDate },
-            },
-            media: { mimeType: prepared.mimeType, body: Readable.from(prepared.buffer) },
-            fields: "id,webViewLink,createdTime,appProperties", supportsAllDrives: true,
-          });
-          stored = created.data;
-        }
+        const originalFilename = originalName === original ? original : `${originalName} -> ${original}`;
+        const result = await findOrCreateNamedPhoto({
+          drive, folderId, weekFolderId, serviceDate, originalName, reserve,
+          create: async (id, scope) => {
+            const finalName = `${serviceDate}_uploaded-${now.fileStamp}_${original.replace(/[^\w.\-]+/g, "_")}`;
+            const created = await drive.files.create({
+              requestBody: {
+                id, name: finalName, parents: [weekFolderId],
+                appProperties: { originalNameKey: scope, uploadKey: sourceId, uploadLogState: "pending", uploadedAt: now.iso, serviceDate },
+              },
+              media: { mimeType: prepared.mimeType, body: Readable.from(prepared.buffer) },
+              fields: NAMED_PHOTO_FIELDS, supportsAllDrives: true,
+            });
+            return created.data;
+          },
+        });
+        const stored = result.file;
+        // Reuse the original retry marker for legacy files; never create a new log
+        // entry just because the same file was compressed differently.
+        sourceId = stored.appProperties?.uploadKey || sourceId;
         const driveFileId = stored.id;
         if (!driveFileId) throw new Error("Google Drive did not return a file ID");
         const webViewLink = stored.webViewLink || `https://drive.google.com/file/d/${driveFileId}/view`;
@@ -147,14 +148,14 @@ export async function POST(req: Request) {
         });
         customer = logResult.customer;
         routingDestination = logResult.route;
-        const receipt = { driveFileId, webViewLink, originalFilename, sourceId };
+        const receipt = { driveFileId, webViewLink, originalFilename, sourceId, duplicate: result.alreadyStored && !logResult.appended };
         confirmed.push(receipt);
         if (logResult.appended) newlyLogged.push(receipt);
 
         // Mark the Drive file as independently recoverable if the sheet was unavailable.
         // A failure here cannot invalidate an already-confirmed log row.
         try {
-          if (stored.appProperties?.uploadLogState !== "logged") await drive.files.update({
+          if (stored.appProperties?.uploadKey && stored.appProperties.uploadLogState !== "logged") await drive.files.update({
             fileId: driveFileId, requestBody: { appProperties: { uploadLogState: "logged" } }, supportsAllDrives: true,
           });
         } catch (error) {
@@ -195,6 +196,7 @@ export async function POST(req: Request) {
     return NextResponse.json({
       ok: complete, count: confirmed.length, expectedCount: files.length,
       message: firstFailure?.message || (complete ? "Drive and upload log confirmed" : "Not all photos confirmed"),
+      duplicateCount: confirmed.filter(file => file.duplicate).length,
       weekFolderName: weekName, weekFolderId, weekFolderLink,
       routedTo: { siteId, address: displayName, addressFolderId: folderId },
       serviceDate, files: confirmed, sheet: { logged: complete },

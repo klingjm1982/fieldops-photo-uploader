@@ -1,4 +1,5 @@
 import { google, type firestore_v1 } from "googleapis";
+import { createHash } from "node:crypto";
 import { readServiceAccount } from "@/app/lib/googleServiceAccount";
 
 type Fields = NonNullable<firestore_v1.Schema$Document["fields"]>;
@@ -270,6 +271,34 @@ export function photoSyncStore() {
         ...(dueAt === undefined ? {} : { dueAt: timestamp(dueAt) }),
       };
       await patch(job.name, fields, [...Object.keys(fields).filter(field => field !== "dueAt"), "dueAt"]);
+    },
+
+    async claimUploadLog(folderId: string, date: string) {
+      const key = createHash("sha256").update(JSON.stringify([folderId, date])).digest("hex");
+      const name = `${parent}/photoUploadLogLocks/${key}`;
+      const fields = { expiresAt: timestamp(Date.now() + 180_000) };
+      const existing = await get(name);
+      let lease: firestore_v1.Schema$Document | null;
+      if (!existing) {
+        lease = await create("photoUploadLogLocks", key, fields);
+      } else if (existing.updateTime && Date.parse(existing.fields?.expiresAt?.timestampValue ?? "") <= Date.now()) {
+        try {
+          lease = await patch(name, fields, ["expiresAt"], existing.updateTime);
+        } catch (error) {
+          if (hasStatus(error, 409) || hasStatus(error, 412)) return null;
+          throw error;
+        }
+      } else return null;
+      if (!lease?.updateTime) return null;
+      const claimedAt = lease.updateTime;
+      return () => patch(name, { expiresAt: timestamp(Date.now()) }, ["expiresAt"], claimedAt);
+    },
+
+    async readReservation(key: string) {
+      const result = await get(`${parent}/${RESERVATIONS}/${key}`);
+      const fileId = stringField(result?.fields, "fileId");
+      return fileId ? { fileId, folderId: stringField(result?.fields, "folderId"),
+        serviceDate: stringField(result?.fields, "serviceDate") } : null;
     },
 
     async reserve(key: string, folderId: string, serviceDate: string, getFileId: () => Promise<string>) {

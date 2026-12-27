@@ -93,6 +93,8 @@ export default function Page() {
   const [pendingCount, setPendingCount] = useState(0);
   const pendingFiles = useRef<File[]>([]);
   const batchConfirmed = useRef(0);
+  const batchDuplicates = useRef(0);
+  const batchPhotoIds = useRef(new Set<string>());
   const uploadingRef = useRef(false);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const libraryInputRef = useRef<HTMLInputElement | null>(null);
@@ -178,6 +180,8 @@ export default function Page() {
   function resetForm() {
     pendingFiles.current = [];
     batchConfirmed.current = 0;
+    batchDuplicates.current = 0;
+    batchPhotoIds.current.clear();
     setPendingCount(0);
     setSelected(null);
     setQuery("");
@@ -262,6 +266,7 @@ export default function Page() {
     }
     const form = new FormData();
     form.append("files", optimized);
+    form.append("originalFilenames", file.name);
     form.append("siteId", selected?.siteId ?? "");
     form.append("folderId", selected?.folderId ?? "");
     form.append("displayName", selected?.displayName ?? "");
@@ -293,7 +298,7 @@ export default function Page() {
             json.routedTo?.addressFolderId !== selected?.folderId) {
           throw new UploadFailure("Server did not confirm both Drive and the upload log. Retry the same photo.", "response", true);
         }
-        return;
+        return { id: json.files[0].driveFileId as string, duplicate: json.files[0]?.duplicate === true };
       } catch (error) {
         lastError = error instanceof UploadFailure ? error
           : new UploadFailure("Connection interrupted before upload confirmation.", "network", true);
@@ -331,6 +336,8 @@ export default function Page() {
     }
     if (!retry) {
       batchConfirmed.current = 0;
+      batchDuplicates.current = 0;
+      batchPhotoIds.current.clear();
       pendingFiles.current = files;
       setUploadedCount(0);
       setTotalToUpload(files.length);
@@ -346,7 +353,9 @@ export default function Page() {
     try {
       for (const file of files) {
         try {
-          await uploadPhoto(file);
+          const receipt = await uploadPhoto(file);
+          if (receipt.duplicate) batchDuplicates.current += 1;
+          batchPhotoIds.current.add(receipt.id);
           batchConfirmed.current += 1;
           setUploadedCount(batchConfirmed.current);
           setUploadMsg(`Confirmed ${batchConfirmed.current} of ${expectedTotal} photos. Keep this page open.`);
@@ -364,14 +373,14 @@ export default function Page() {
       }
 
       const uploadedTotal = batchConfirmed.current;
-      setUploadMsg(`✅ Upload complete — ${uploadedTotal}/${expectedTotal} photos confirmed in Drive and the upload log. Receipt: ${selected.displayName} | Service date: ${serviceDate}`);
+      setUploadMsg(`✅ Upload complete — ${uploadedTotal}/${expectedTotal} photos confirmed in Drive and the upload log.${batchDuplicates.current ? ` ${batchDuplicates.current} already existed; no duplicate copy created.` : ""} Receipt: ${selected.displayName} | Service date: ${serviceDate}`);
       if (routeCompletion) {
         markRouteStopComplete(routeCompletion.crewId, routeCompletion.date, routeCompletion.stopKey);
         const progressBody = JSON.stringify({
           date: routeCompletion.date,
           stopKey: routeCompletion.stopKey,
           status: "completed",
-          photoCount: uploadedTotal,
+          photoCount: batchPhotoIds.current.size,
         });
         if (navigator.sendBeacon) {
           navigator.sendBeacon("/api/route-progress", new Blob([progressBody], { type: "application/json" }));
