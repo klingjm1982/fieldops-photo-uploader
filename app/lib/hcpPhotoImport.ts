@@ -241,13 +241,13 @@ export async function importHcpPhoto(params: {
   const existing = await readImportedFile(drive, reservation.fileId, key);
   if (existing) return outcome(existing, true);
 
-  weekFolderId ??= await weeklyFolder(drive, folderId, week, destination.driveId);
+  const destinationWeekFolderId = weekFolderId ?? await weeklyFolder(drive, folderId, week, destination.driveId);
   // HCP sometimes has no original filename. Do not collapse distinct unnamed
   // attachments into a single generic basename.
   const originalName = originalPhotoNameKey(filename)
     ? filename : `Housecall-Pro-photo-${key}.jpg`;
   const result = await findOrCreateNamedPhoto({
-    drive, folderId, weekFolderId, serviceDate, originalName,
+    drive, folderId, weekFolderId: destinationWeekFolderId, serviceDate, originalName,
     sharedDriveId: destination.driveId, reserve, preferredId: reservation.fileId,
     create: async (id, scope) => {
       const prepared = await prepareUploadFile(await fetchPhoto(url, originalName, mimeType));
@@ -257,7 +257,7 @@ export async function importHcpPhoto(params: {
         requestBody: {
           id,
           name: `${serviceDate}_uploaded-${now.fileStamp}_${safeName}`,
-          parents: [weekFolderId],
+          parents: [destinationWeekFolderId],
           appProperties: { [IMPORT_KEY]: key, originalNameKey: scope, serviceDate },
         },
         media: { mimeType: prepared.mimeType, body: Readable.from(prepared.buffer) },
