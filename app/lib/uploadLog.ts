@@ -1,4 +1,6 @@
 import { google } from "googleapis";
+import { driveLinkId } from "@/app/lib/photoNameDedup";
+import { photoSyncStore } from "@/app/lib/hcpPhotoSyncStore";
 import { readServiceAccount } from "@/app/lib/googleServiceAccount";
 
 async function getSheetsClient() {
@@ -147,91 +149,111 @@ export async function appendUploadLogRow(params: {
   customer?: string;
   sourceId?: string;
 }) {
-  const sheetId = process.env.GOOGLE_SHEET_ID;
-  const tab = process.env.GOOGLE_UPLOADS_TAB || "UploadsLog";
-  if (!sheetId) throw new Error("Missing GOOGLE_SHEET_ID");
-
-  const sheets = await getSheetsClient();
-  const matchedCustomer = await customerForFolder(
-    sheets,
-    sheetId,
-    params.addressFolderId || params.siteId
-  );
-  const customer = matchedCustomer || params.customer?.trim() || "";
-  const route = matchedCustomer ? routeForCustomer(matchedCustomer) : "unassigned";
-  const headerResp = await sheets.spreadsheets.values.get({
-    spreadsheetId: sheetId,
-    range: `${tab}!A1:U1`,
-  });
-  const headers = headerResp.data.values?.[0] ?? [];
-  const requiredHeaders = [
-    [10, "serviceDate"],
-    [20, "Customer"],
-  ] as const;
-  const headerUpdates = requiredHeaders.filter(([index, value]) =>
-    String(headers[index] ?? "").trim().toLowerCase() !== value.toLowerCase()
-  );
-  if (headerUpdates.length > 0) {
-    await sheets.spreadsheets.values.batchUpdate({
+  // Serialize check-and-append by property and actual service date, so a manual
+  // receipt and HCP batch cannot create competing rows for the same Drive ID.
+  const release = await photoSyncStore().claimUploadLog(params.addressFolderId || params.siteId, params.serviceDate);
+  if (!release) throw new Error("Another photo receipt is being saved. Retry to confirm the same Drive file.");
+  try {
+    const sheetId = process.env.GOOGLE_SHEET_ID;
+    const tab = process.env.GOOGLE_UPLOADS_TAB || "UploadsLog";
+    if (!sheetId) throw new Error("Missing GOOGLE_SHEET_ID");
+  
+    const sheets = await getSheetsClient();
+    const matchedCustomer = await customerForFolder(
+      sheets,
+      sheetId,
+      params.addressFolderId || params.siteId
+    );
+    const customer = matchedCustomer || params.customer?.trim() || "";
+    const route = matchedCustomer ? routeForCustomer(matchedCustomer) : "unassigned";
+    const headerResp = await sheets.spreadsheets.values.get({
       spreadsheetId: sheetId,
-      requestBody: {
-        valueInputOption: "USER_ENTERED",
-        data: headerUpdates.map(([index, value]) => ({
-          range: `${tab}!${String.fromCharCode(65 + index)}1`,
-          values: [[value]],
-        })),
-      },
+      range: `${tab}!A1:U1`,
     });
-  }
-
-  if (params.sourceId) {
-    const existing = await sheets.spreadsheets.values.get({
-      spreadsheetId: sheetId,
-      range: `${tab}!${params.sourceId.startsWith("manual-") ? "G2:J" : "J2:J"}`,
-    });
-    const marker = `[source:${params.sourceId}]`;
-    const manual = params.sourceId.startsWith("manual-");
-    const previous = (existing.data.values ?? []).find(row => String(row[manual ? 3 : 0] ?? "").includes(marker));
-    if (previous) {
-      // A retry must confirm the very same Drive file, not a replacement whose
-      // link differs from the existing log row (e.g. a deleted original).
-      if (manual && !params.driveFileIds.every(id => String(previous[0] ?? "").includes("/d/" + id + "/"))) {
-        throw new Error("Upload key exists with a different Drive link; reconciliation required");
-      }
-      return { appended: false, customer, route, matchedByFolderId: Boolean(matchedCustomer) };
+    const headers = headerResp.data.values?.[0] ?? [];
+    const requiredHeaders = [
+      [10, "serviceDate"],
+      [20, "Customer"],
+    ] as const;
+    const headerUpdates = requiredHeaders.filter(([index, value]) =>
+      String(headers[index] ?? "").trim().toLowerCase() !== value.toLowerCase()
+    );
+    if (headerUpdates.length > 0) {
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: sheetId,
+        requestBody: {
+          valueInputOption: "USER_ENTERED",
+          data: headerUpdates.map(([index, value]) => ({
+            range: `${tab}!${String.fromCharCode(65 + index)}1`,
+            values: [[value]],
+          })),
+        },
+      });
     }
+  
+    // A Drive file may be reused by HCP and the manual uploader. Check the
+    // actual file ID, not just the source marker, before appending another row.
+    const existing = await sheets.spreadsheets.values.get({ spreadsheetId: sheetId, range: `${tab}!D2:K` });
+    const rows = existing.data.values ?? [];
+    const marker = params.sourceId ? `[source:${params.sourceId}]` : "";
+    const prior = marker ? rows.find(row => String(row[6] ?? "").includes(marker)) : undefined;
+    if (prior && params.sourceId?.startsWith("manual-") &&
+        !params.driveFileIds.every(id => String(prior[3] ?? "").split(/\r?\n/).some(link => driveLinkId(link) === id))) {
+      throw new Error("Upload key exists with a different Drive link; reconciliation required");
+    }
+    const logged = new Set<string>();
+    for (const row of rows) {
+      for (const link of String(row[3] ?? "").split(/\r?\n/)) {
+        const id = driveLinkId(link);
+        if (!id || !params.driveFileIds.includes(id)) continue;
+        if (String(row[0] ?? "").trim() !== params.addressFolderId ||
+            (String(row[7] ?? "").trim() && String(row[7]).trim() !== params.serviceDate)) {
+          throw new Error("Photo is already logged against a different property or service date; reconciliation required");
+        }
+        logged.add(id);
+      }
+    }
+    const pending = params.driveFileIds.map((id, i) => ({ id, link: params.driveLinks[i], filename: params.originalFilenames[i] }))
+      .filter(item => !logged.has(item.id));
+    if (!pending.length) return { appended: false, customer, route, matchedByFolderId: Boolean(matchedCustomer) };
+    if (pending.some(item => !item.link || driveLinkId(item.link) !== item.id)) {
+      throw new Error("Could not verify the Drive link before logging photos");
+    }
+  
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: sheetId,
+      range: `${tab}!A:U`,
+      valueInputOption: "USER_ENTERED",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [[
+        params.timestampISO,
+        params.address,
+        params.siteId,
+        params.addressFolderId,
+        params.weekFolderName,
+        `${pending.length} file(s)`,
+        pending.map(item => item.link).join("\n"),
+        pending.map(item => item.filename || "").join("\n"),
+        params.uploadedBy || "",
+        [params.notes, params.sourceId ? `[source:${params.sourceId}]` : ""].filter(Boolean).join(" "),
+        params.serviceDate,
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        customer,
+      ]] },
+    });
+    return { appended: true, customer, route, matchedByFolderId: Boolean(matchedCustomer) };
+  } finally {
+    // A receipt already confirmed in Sheets must not fail on lease release.
+    await release().catch(() => undefined);
   }
-
-  await sheets.spreadsheets.values.append({
-    spreadsheetId: sheetId,
-    range: `${tab}!A:U`,
-    valueInputOption: "USER_ENTERED",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values: [[
-      params.timestampISO,
-      params.address,
-      params.siteId,
-      params.addressFolderId,
-      params.weekFolderName,
-      `${params.driveFileIds.length} file(s)`,
-      params.driveLinks.join("\n"),
-      params.originalFilenames.join("\n"),
-      params.uploadedBy || "",
-      [params.notes, params.sourceId ? `[source:${params.sourceId}]` : ""].filter(Boolean).join(" "),
-      params.serviceDate,
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      customer,
-    ]] },
-  });
-  return { appended: true, customer, route, matchedByFolderId: Boolean(matchedCustomer) };
 }
 
 
