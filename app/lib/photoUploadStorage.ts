@@ -84,7 +84,10 @@ function getISOWeekFromLocalDate(parts: Pick<LocalTimeParts, "year" | "month" | 
 }
 export function weekFolderName(parts: Pick<LocalTimeParts, "year" | "month" | "day">) {
   const { year, week } = getISOWeekFromLocalDate(parts);
-  return `${year}-W${String(week).padStart(2, "0")}`;
+  // Keep service-calendar years separate at the ISO year boundary.
+  const calendarYear = Number(parts.year);
+  const calendarWeek = year < calendarYear ? 0 : year > calendarYear ? 53 : week;
+  return `${calendarYear}-W${String(calendarWeek).padStart(2, "0")}`;
 }
 
 export function datePartsFromServiceDate(serviceDate: string) {
@@ -105,41 +108,55 @@ export async function getDriveClient(timeout?: number) {
 }
 
 // ---------- Drive helpers ----------
+// Return one exact child or fail on ambiguity rather than silently choose a duplicate.
+async function uniqueChildFolder(
+  drive: drive_v3.Drive, parentFolderId: string, name: string, sharedDriveId?: string
+) {
+  const escaped = name.replace(/'/g, "\\'");
+  const { data } = await drive.files.list({
+    q: `mimeType='application/vnd.google-apps.folder' and name='${escaped}' and '${parentFolderId}' in parents and trashed=false`,
+    fields: "files(id,name),nextPageToken,incompleteSearch",
+    pageSize: 2,
+    supportsAllDrives: true,
+    includeItemsFromAllDrives: true,
+    ...(sharedDriveId ? { corpora: "drive", driveId: sharedDriveId } : {}),
+  });
+  if (data.incompleteSearch || data.nextPageToken || (data.files?.length ?? 0) > 1) {
+    throw new Error("Ambiguous destination folders; review duplicates in Drive.");
+  }
+  return data.files?.[0]?.id || null;
+}
+
 export async function findOrCreateWeeklySubfolder(
   drive: drive_v3.Drive,
   parentFolderId: string,
   name: string,
   sharedDriveId?: string,
 ) {
-  const safeName = name.replace(/'/g, "\\'");
-  const q =
-    `mimeType='application/vnd.google-apps.folder' ` +
-    `and name='${safeName}' ` +
-    `and '${parentFolderId}' in parents ` +
-    `and trashed=false`;
-
-  const existing = await drive.files.list({
-    q,
-    fields: "files(id,name,webViewLink)",
-    pageSize: 1,
-    supportsAllDrives: true,
-    includeItemsFromAllDrives: true,
-    ...(sharedDriveId ? { corpora: "drive", driveId: sharedDriveId } : {}),
-  });
-
-  const found = existing.data.files?.[0];
-  if (found?.id) return found.id as string;
-
+  const serviceYear = /^(20\d{2})-W\d{2}$/.exec(name)?.[1];
+  // Existing property IDs remain stable. Once the year archive exists, late
+  // photos for that year are routed into it, never into the current year.
+  const archiveId = serviceYear
+    ? await uniqueChildFolder(drive, parentFolderId, `${serviceYear} Archive`, sharedDriveId)
+    : null;
+  const rootWeek = await uniqueChildFolder(drive, parentFolderId, name, sharedDriveId);
+  const archivedWeek = archiveId
+    ? await uniqueChildFolder(drive, archiveId, name, sharedDriveId)
+    : null;
+  if (rootWeek && archivedWeek && rootWeek !== archivedWeek) {
+    throw new Error("Week exists both in property root and archive; review before uploading.");
+  }
+  if (archivedWeek || rootWeek) return (archivedWeek || rootWeek) as string;
+  const destination = archiveId || parentFolderId;
+  // Recheck the destination before creating to reduce concurrent duplicates.
+  const concurrent = await uniqueChildFolder(drive, destination, name, sharedDriveId);
+  if (concurrent) return concurrent;
   const created = await drive.files.create({
-    requestBody: {
-      name,
-      mimeType: "application/vnd.google-apps.folder",
-      parents: [parentFolderId],
-    },
+    requestBody: { name, mimeType: "application/vnd.google-apps.folder", parents: [destination] },
     fields: "id",
     supportsAllDrives: true,
   });
-
+  if (!created.data.id) throw new Error("Drive did not confirm the weekly folder.");
   return created.data.id as string;
 }
 

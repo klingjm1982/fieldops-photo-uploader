@@ -4,7 +4,6 @@ import { checkHcpDriveFolder, importedHcpPhotoBatch, importHcpPhoto, photoHostAl
 import { photoSyncStore, type SyncJob } from "@/app/lib/hcpPhotoSyncStore";
 import { localTimeParts } from "@/app/lib/photoUploadStorage";
 import { appendUploadLogRow, findActiveSiteFolder } from "@/app/lib/uploadLog";
-import { buildCorrigoQueue } from "@/app/lib/corrigoSync";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -135,7 +134,7 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
   if (entry.imported.length) {
     const batch = await importedHcpPhotoBatch({ keys: entry.imported, folderId, serviceDate });
     const loggedAt = localTimeParts(new Date(), process.env.SERVICE_TIME_ZONE || "America/Chicago");
-    const logResult = await appendUploadLogRow({
+    await appendUploadLogRow({
       timestampISO: loggedAt.iso,
       serviceDate,
       address,
@@ -151,9 +150,6 @@ async function processJob(store: Store, entry: SyncJob, key: string, deadline: n
       customer,
       sourceId: `hcp:${entry.eventId}`,
     });
-    if (logResult.route === "corrigo") {
-      await buildCorrigoQueue(serviceDate.slice(0, 7));
-    }
   }
   return store.update(entry, entry.imported.length ? "imported" : "no_photos", undefined, "", addressId);
 }
