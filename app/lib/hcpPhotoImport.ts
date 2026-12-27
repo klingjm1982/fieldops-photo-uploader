@@ -3,6 +3,7 @@ import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { drive_v3 } from "googleapis";
+import { findOrCreateNamedPhoto, NAMED_PHOTO_FIELDS, originalPhotoNameKey } from "@/app/lib/photoNameDedup";
 import {
   datePartsFromServiceDate,
   findOrCreateWeeklySubfolder,
@@ -121,7 +122,7 @@ export async function checkHcpDriveFolder(folderId: string, timeout?: number) {
   return await getDestination(await getDriveClient(timeout), folderId);
 }
 
-async function reserveFile(drive: drive_v3.Drive, key: string, folderId: string, serviceDate: string) {
+async function reserveFile(drive: drive_v3.Drive, key: string, folderId: string, serviceDate: string, chooseId?: () => Promise<string>) {
   const directory = path.join(process.cwd(), ".fieldops-hcp-imports");
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const filename = path.join(directory, `${key}.json`);
@@ -131,8 +132,7 @@ async function reserveFile(drive: drive_v3.Drive, key: string, folderId: string,
     if (!hasCode(error, "ENOENT")) throw error;
   }
 
-  const generated = await drive.files.generateIds({ count: 1, space: "drive" });
-  const fileId = generated.data.ids?.[0];
+  const fileId = chooseId ? await chooseId() : (await drive.files.generateIds({ count: 1, space: "drive" })).data.ids?.[0];
   if (!fileId) throw new Error("Google Drive did not reserve a file ID.");
   const reservation = { fileId, folderId, serviceDate };
   const temporary = path.join(directory, `${randomUUID()}.tmp`);
@@ -158,7 +158,11 @@ async function readImportedFile(drive: drive_v3.Drive, fileId: string, key: stri
     if (hasCode(error, 404)) return null;
     throw error;
   }
-  if (file.trashed || file.appProperties?.[IMPORT_KEY] !== key) {
+  if (file.trashed) throw new PhotoImportError("The reserved Drive file has changed. Review it in Drive before retrying.", 409);
+  if (file.appProperties?.[IMPORT_KEY] !== key) {
+    // A simultaneous manual upload can create the shared reserved ID first.
+    // The shared filename helper will still verify name, date and parent.
+    if (file.appProperties?.originalNameKey) return null;
     throw new PhotoImportError("The reserved Drive file has changed. Review it in Drive before retrying.", 409);
   }
   return file;
@@ -225,45 +229,58 @@ export async function importHcpPhoto(params: {
     throw new PhotoImportError("This photo is already assigned to a different site or service date. Check the original import.", 409);
   }
 
-  const { fileId } = reservation;
+  const reserve: ReservePhoto = params.saveReservation ??
+    ((name, site, date, chooseId) => reserveFile(drive, name, site, date, chooseId));
   const outcome = (file: drive_v3.Schema$File, alreadyImported: boolean) => ({
-    fileId,
-    fileLink: file.webViewLink || `https://drive.google.com/open?id=${encodeURIComponent(fileId)}`,
+    fileId: file.id || "",
+    fileLink: file.webViewLink || `https://drive.google.com/open?id=${encodeURIComponent(file.id || "")}`,
     weekFolderName: week,
     alreadyImported,
   });
-  const existing = await readImportedFile(drive, fileId, key);
+  // Preserve the existing attachment-ID idempotency, even for old imports.
+  const existing = await readImportedFile(drive, reservation.fileId, key);
   if (existing) return outcome(existing, true);
 
-  const prepared = await prepareUploadFile(await fetchPhoto(url, filename, mimeType));
   weekFolderId ??= await weeklyFolder(drive, folderId, week, destination.driveId);
-  const now = localTimeParts(new Date(), process.env.SERVICE_TIME_ZONE || "America/Chicago");
-  const safeName = prepared.finalOriginalName.replace(/[^\w.\-]+/g, "_");
-  try {
-    const created = await drive.files.create({
-      requestBody: {
-        id: fileId,
-        name: `${serviceDate}_uploaded-${now.fileStamp}_${safeName}`,
-        parents: [weekFolderId],
-        appProperties: { [IMPORT_KEY]: key },
-      },
-      media: { mimeType: prepared.mimeType, body: Readable.from(prepared.buffer) },
-      fields: FILE_FIELDS,
-      supportsAllDrives: true,
-    });
-    return outcome(created.data, false);
-  } catch (error) {
-    if (!hasCode(error, 409)) throw error;
-    const saved = await readImportedFile(drive, fileId, key);
-    if (saved) return outcome(saved, true);
-    throw new PhotoImportError("Drive is still settling the previous import. Retry to check the same file ID.", 409);
+  // HCP sometimes has no original filename. Do not collapse distinct unnamed
+  // attachments into a single generic basename.
+  const originalName = originalPhotoNameKey(filename)
+    ? filename : `Housecall-Pro-photo-${key}.jpg`;
+  const result = await findOrCreateNamedPhoto({
+    drive, folderId, weekFolderId, serviceDate, originalName,
+    sharedDriveId: destination.driveId, reserve, preferredId: reservation.fileId,
+    create: async (id, scope) => {
+      const prepared = await prepareUploadFile(await fetchPhoto(url, originalName, mimeType));
+      const now = localTimeParts(new Date(), process.env.SERVICE_TIME_ZONE || "America/Chicago");
+      const safeName = prepared.finalOriginalName.replace(/[^\w.\-]+/g, "_");
+      const created = await drive.files.create({
+        requestBody: {
+          id,
+          name: `${serviceDate}_uploaded-${now.fileStamp}_${safeName}`,
+          parents: [weekFolderId],
+          appProperties: { [IMPORT_KEY]: key, originalNameKey: scope, serviceDate },
+        },
+        media: { mimeType: prepared.mimeType, body: Readable.from(prepared.buffer) },
+        fields: NAMED_PHOTO_FIELDS, supportsAllDrives: true,
+      });
+      return created.data;
+    },
+  });
+  // A duplicate attachment can correctly refer to the original file created
+  // by another attachment or by the subcontractor uploader. Keep the mapping
+  // for HCP batch verification without rewriting the original file metadata.
+  const alias = await reserve("filename-alias-" + key, folderId, serviceDate, async () => result.file.id!);
+  if (alias.fileId !== result.file.id || alias.folderId !== folderId || alias.serviceDate !== serviceDate) {
+    throw new PhotoImportError("Photo attachment alias has a conflicting destination.", 409);
   }
+  return outcome(result.file, result.alreadyStored);
 }
 
 export async function importedHcpPhotoBatch(params: {
   keys: string[];
   folderId: string;
   serviceDate: string;
+  readReservation?: (key: string) => Promise<Reservation | null>;
 }) {
   const dateParts = datePartsFromServiceDate(params.serviceDate);
   if (!dateParts) throw new PhotoImportError("Enter a valid service date.", 400);
@@ -281,8 +298,19 @@ export async function importedHcpPhotoBatch(params: {
     ...(destination.driveId ? { corpora: "drive", driveId: destination.driveId } : {}),
   });
   if (data.nextPageToken) throw new Error("The weekly Drive folder contains too many files to verify in one pass.");
-  const files = (data.files ?? []).filter(file => wanted.has(file.appProperties?.[IMPORT_KEY] ?? ""));
-  if (files.length !== wanted.size) throw new Error("One or more imported HCP photos are not yet visible in Drive.");
+  const allFiles = data.files ?? [];
+  const byId = new Map(allFiles.filter(file => file.id).map(file => [file.id!, file]));
+  const direct = new Map(allFiles.filter(file => file.appProperties?.[IMPORT_KEY])
+    .map(file => [file.appProperties![IMPORT_KEY], file]));
+  const aliases = await Promise.all([...wanted].map(async key => {
+    const file = direct.get(key);
+    if (file) return file;
+    const alias = await params.readReservation?.("filename-alias-" + key);
+    if (!alias || alias.folderId !== params.folderId || alias.serviceDate !== params.serviceDate) return undefined;
+    return byId.get(alias.fileId);
+  }));
+  if (aliases.some(file => !file?.id)) throw new Error("One or more imported HCP photos are not yet visible in Drive.");
+  const files = [...new Map(aliases.flatMap(file => file?.id ? [[file.id, file] as const] : [])).values()];
   return {
     weekFolderName: week,
     weekFolderId,
